@@ -1,9 +1,9 @@
 (defsystem "http-backend-async"
-  :version "0.2.34"
+  :version "0.2.35"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "egao1980"
   :license "MIT"
-  :depends-on ((:version "http-protocol" "0.4.5")
+  :depends-on ((:version "http-protocol" "0.4.6")
                (:version "event-protocol" "0.2.2")
                "ws-protocol"
                "http-encoding-chipz"
@@ -32,6 +32,7 @@
   :serial t
   :pathname "src"
   :components ((:file "package")
+               (:file "conditions")
                (:file "pool")
                (:file "socket")
                (:file "socks")
