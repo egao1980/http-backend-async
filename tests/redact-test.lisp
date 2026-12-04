@@ -68,15 +68,19 @@
 
 (defmethod stream-element-type ((s failing-upload)) '(unsigned-byte 8))
 
-(defmethod trivial-gray-streams:stream-read-sequence
-    ((s failing-upload) seq start end &key)
-  (declare (ignore seq start end))
+(defun %fail-upload ()
   (setf *upload-trace* (with-output-to-string (o)
                          (uiop:print-backtrace :stream o :count 80)))
   (error "upload source failed"))
 
+(defmethod trivial-gray-streams:stream-read-sequence
+    ((s failing-upload) seq start end &key)
+  (declare (ignore seq start end))
+  (%fail-upload))
+
+;;; CCL's READ-SEQUENCE reaches a Gray stream through STREAM-READ-BYTE.
 (defmethod trivial-gray-streams:stream-read-byte ((s failing-upload))
-  (error "upload source failed"))
+  (%fail-upload))
 
 (deftest failing-request-condition-and-frames-are-token-free
   (setf *upload-trace* nil)

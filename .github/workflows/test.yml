@@ -67,3 +67,38 @@ jobs:
       - uses: egao1980/cl-repository/.github/actions/ci@main
         with:
           phase: test
+
+  # CCL on the macOS leg: native arm64 CCL 1.14 on the self-hosted Mac. Its
+  # compiler cannot compile a closure over 30 or more values (#101), which
+  # SEND-ASYNC once was. No `ros install` / `ros use` on a self-hosted runner:
+  # Roswell's config is shared there, and both change its default Lisp.
+  test-ccl-macos:
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.map)['macos-latest'] || 'macos-latest' }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      packages: read
+    env:
+      HTTP_ASYNC_EVENT_BACKEND: libuv
+      HTTP_ASYNC_LIVE: "1"
+      CL_REPOSITORY_LISP: ccl-bin/1.14
+    steps:
+      - uses: actions/checkout@v5
+      - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
+        with:
+          sbcl-version: ${{ env.SBCL_VERSION }}
+          roswell-version: ${{ env.ROSWELL_VERSION }}
+          # Named with its version: plain `ros -L ccl-bin` reads ccl-bin.version
+          # from Roswell's config, which the self-hosted Mac shares
+          # (cl-repository#316). Installed on a hosted runner only.
+          lisp: ${{ env.CL_REPOSITORY_LISP }}
+      - name: Test in CCL
+        run: |
+          set -euo pipefail
+          : "${CL_REPOSITORY_DEST:?}"
+          client="${CL_REPOSITORY_CLIENT_DIR:-$(ls -d "$CL_REPOSITORY_DEST"/cl-oci-*/ | sort -V | tail -1)}"
+          ros -L "$CL_REPOSITORY_LISP" +Q -- "${client%/}/roswell/cl-repo.ros" test </dev/null

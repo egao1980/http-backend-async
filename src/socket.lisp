@@ -1,5 +1,11 @@
 (in-package #:http-backend-async)
 
+;;; Non-SBCL POSIX Lisps (CCL, ECL) read and write sockets through recv /
+;;; send on the descriptor (%POSIX-IO, #101).
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  #+(and (not sbcl) (not abcl) (not windows) (not win32) (not mswindows) (or darwin linux freebsd))
+  (pushnew :http-backend-async-posix-io *features*))
+
 ;;; Portable TCP via usocket (not an ASDF dep on sb-bsd-sockets / iolib).
 ;;; iolib is Unix-only; usocket covers Windows + unix.
 ;;;
@@ -70,11 +76,14 @@ CCL), so look the package up first."
             :message "cannot extract socket fd for register-io on this Lisp"))))
 
 (defun set-socket-nonblocking (usock nonblocking)
-  "Best-effort nonblocking mode for register-io I/O."
+  "Best-effort nonblocking mode for register-io I/O. SBCL through
+   sb-bsd-sockets; other POSIX Lisps (CCL) set O_NONBLOCK on the descriptor,
+   which %POSIX-IO reads and writes (#101)."
   (let* ((impl (%impl-socket usock))
          (setf-fn (%soft-setf :sb-bsd-sockets "NON-BLOCKING-MODE")))
-    (when setf-fn
-      (funcall (fdefinition setf-fn) nonblocking impl)))
+    (if setf-fn
+        (funcall (fdefinition setf-fn) nonblocking impl)
+        #+http-backend-async-posix-io (%set-fd-nonblocking (socket-fd usock) nonblocking)))
   usock)
 
 (defun socket-byte-stream (usock)
@@ -264,6 +273,73 @@ Returns NIL if connect still pending (spurious wakeup)."
     (set-socket-nonblocking usock t)
     t))
 
+;;; --- Other POSIX Lisps: recv / send on the descriptor ---------------------
+;;;
+;;; SBCL reads and writes through sb-bsd-sockets. Other Lisps (CCL, ECL) had
+;;; only the usocket stream, and READ-SEQUENCE on it waits until the buffer is
+;;; full or the peer closes: a keep-alive response never returned and the event
+;;; loop stopped in the read (#101, seen once CCL 1.14 arm64 could compile
+;;; SEND-ASYNC). There the descriptor is set O_NONBLOCK and recv / send go
+;;; through CFFI, as the Windows path does, so a read returns what has
+;;; arrived and a would-block returns NIL.
+
+#+http-backend-async-posix-io
+(progn
+  (defconstant +f-getfl+ 3)
+  (defconstant +f-setfl+ 4)
+  (defconstant +o-nonblock+ #+linux #x800 #-linux 4)
+  ;; MSG_DONTWAIT as well, should O_NONBLOCK not be set; MSG_NOSIGNAL (Linux)
+  ;; so a peer that closed gives EPIPE, not SIGPIPE.
+  (defconstant +msg-flags+ #+linux (logior #x40 #x4000) #-linux #x80)
+  (defconstant +eintr+ 4)
+  (defconstant +eagain+ #+linux 11 #-linux 35)
+
+  (defun %errno ()
+    (cffi:mem-ref (cffi:foreign-funcall #+linux "__errno_location" #-linux "__error"
+                                        :pointer)
+                  :int))
+
+  (defun %set-fd-nonblocking (fd nonblocking)
+    (let ((flags (cffi:foreign-funcall "fcntl" :int fd :int +f-getfl+ :int)))
+      (when (>= flags 0)
+        (cffi:foreign-funcall "fcntl" :int fd :int +f-setfl+
+                                      :int (if nonblocking
+                                               (logior flags +o-nonblock+)
+                                               (logandc2 flags +o-nonblock+))
+                                      :int))))
+
+  (defun %posix-io (usock operation octets start end)
+    "recv (OPERATION :RECV) into, or send (:SEND) from, OCTETS[START,END) on
+USOCK's descriptor. → count (0 = EOF for :RECV), NIL for would-block; any
+other error → HTTP-CONNECTION-ERROR."
+    (let* ((fd (socket-fd usock))
+           (len (- end start))
+           (buf (if (and (typep octets '(simple-array (unsigned-byte 8) (*)))
+                         (zerop start))
+                    octets
+                    (let ((copy (make-array len :element-type '(unsigned-byte 8))))
+                      (when (eq operation :send)
+                        (replace copy octets :start2 start :end2 end))
+                      copy)))
+           (n 0) (err 0))
+      (cffi:with-pointer-to-vector-data (ptr buf)
+        (setf n (if (eq operation :recv)
+                    (cffi:foreign-funcall "recv" :int fd :pointer ptr
+                                                 :size len :int +msg-flags+ :long)
+                    (cffi:foreign-funcall "send" :int fd :pointer ptr
+                                                 :size len :int +msg-flags+ :long)))
+        (when (minusp n)
+          (setf err (%errno))))
+      (cond
+        ((not (minusp n))
+         (when (and (eq operation :recv) (not (eq buf octets)))
+           (replace octets buf :start1 start :end2 n))
+         n)
+        ((member err (list +eagain+ +eintr+)) nil)
+        (t (error 'http-connection-error
+                  :message (format nil "socket ~(~a~) failed: errno ~d"
+                                   operation err)))))))
+
 ;;; --- Windows: recv / send through Winsock directly ---------------------------
 ;;;
 ;;; SB-BSD-SOCKETS declares recvfrom / send as returning SSIZE-T (64-bit on
@@ -328,6 +404,8 @@ Winsock error → HTTP-CONNECTION-ERROR."
     (when (zerop len) (return-from socket-send-octets 0))
     #+(and sbcl win32)
     (return-from socket-send-octets (%wsa-io usock :send octets start end))
+    #+http-backend-async-posix-io
+    (return-from socket-send-octets (%posix-io usock :send octets start end))
     (cond
       (send
        ;; SBCL SOCKET-SEND has no offset — displace for partial sends.
@@ -370,6 +448,8 @@ Winsock error → HTTP-CONNECTION-ERROR."
    socket error (the peer reset it) → HTTP-CONNECTION-ERROR."
   #+(and sbcl win32)
   (return-from socket-recv-octets (%wsa-io usock :recv buffer 0 (length buffer)))
+  #+http-backend-async-posix-io
+  (return-from socket-recv-octets (%posix-io usock :recv buffer 0 (length buffer)))
   (let* ((impl (%impl-socket usock))
          (recv (%soft :sb-bsd-sockets "SOCKET-RECEIVE")))
     (cond
@@ -413,11 +493,12 @@ Winsock error → HTTP-CONNECTION-ERROR."
 (defun socket-idle-open-p (usock)
   "T when idle USOCK still looks open: a nonblocking recv would block.
    EOF (the peer closed it, e.g. its keep-alive timeout fired), stray octets
-   or an error mean it must not carry another request. Raw (SBCL)
-   socket-receive only -- the stream fallback would block -- and never on a
-   TLS socket, whose records the probe would consume."
+   or an error mean it must not carry another request. Raw socket-receive
+   (SBCL) or recv (%POSIX-IO) only -- a stream read would block -- and never
+   on a TLS socket, whose records the probe would consume."
   (if (or (not *probe-idle-sockets*)
-          (null (%soft :sb-bsd-sockets "SOCKET-RECEIVE")))
+          (and (null (%soft :sb-bsd-sockets "SOCKET-RECEIVE"))
+               (not (member :http-backend-async-posix-io *features*))))
       t
       (let ((probe (make-array 1 :element-type '(unsigned-byte 8))))
         (handler-case (null (socket-recv-octets usock probe))
