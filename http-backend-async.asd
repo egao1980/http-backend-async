@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.2.37"
+  :version "0.2.38"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "egao1980"
   :license "MIT"
@@ -52,7 +52,11 @@
   :depends-on ("http-backend-async" "rove" "bordeaux-threads" "usocket" "ws-protocol"
                "trivial-gray-streams"
                ;; encoded-stream-test: br next to gzip, and the flushed fixtures
-               "http-encoding-brotli" "compression-protocol/testing")
+               "http-encoding-brotli" "compression-protocol/testing"
+               ;; the optional HTTP/2 and RFC 8441 code under test: loaded
+               ;; here, so ENSURE-HTTP2 / ENSURE-FAST-WEBSOCKET find them
+               ;; loaded and do not call ASDF inside the test-op
+               "http2/client" "fast-websocket")
   :pathname "tests"
   :serial t
   :components ((:file "package")

@@ -31,7 +31,12 @@
          (maker-name (ecase key
                        (:libuv "MAKE-LIBUV-BACKEND")
                        (:libev "MAKE-LIBEV-BACKEND"))))
-    (asdf:load-system sys)
+    ;; `cl-repo test` loads the backend before the test-op (:ci :env
+    ;; :load-before-test). Loading it here, inside the test-op, is a recursive
+    ;; OPERATE (an ASDF warning on every call), so only a bare
+    ;; ASDF:TEST-SYSTEM without it does.
+    (unless (asdf:component-loaded-p sys)
+      (asdf:load-system sys))
     (funcall (symbol-function (find-symbol maker-name pkg)))))
 
 (defmacro with-async-test ((backend-var loop-var http-backend-var) &body body)
@@ -106,7 +111,8 @@
     (values result octets)))
 
 (defun %body-text (res)
-  (babel:octets-to-string (response-body res) :encoding :utf-8 :errorp nil))
+  (babel:octets-to-string (coerce (response-body res) '(vector (unsigned-byte 8)))
+                          :encoding :utf-8 :errorp nil))
 
 (defun %read-line-octets (stream)
   (let ((out (make-array 0 :element-type '(unsigned-byte 8)
