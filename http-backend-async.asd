@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.2.36"
+  :version "0.2.37"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "egao1980"
   :license "MIT"
@@ -61,6 +61,7 @@
                (:file "pool-test")
                (:file "keep-alive-test")
                (:file "redact-test")
+               (:file "closure-budget-test")
                (:file "proxy-test")
                (:file "https-proxy-test")
                (:file "proxy-redirect-test")

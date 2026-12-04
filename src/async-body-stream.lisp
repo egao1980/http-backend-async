@@ -246,6 +246,12 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
     (%async-body-signal-space space)
     pos))
 
+;;; CCL's OPEN-STREAM-P is a generic function whose FUNDAMENTAL-STREAM method
+;;; answers T even after CLOSE; report the stream's own state there.
+#+ccl
+(defmethod open-stream-p ((s async-body-input-stream))
+  (async-body-open-p s))
+
 (defmethod close ((s async-body-input-stream) &key abort)
   (declare (ignore abort))
   (%async-body-run-finish

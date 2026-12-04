@@ -113,6 +113,22 @@
   (write-sequence (babel:string-to-octets "ok") stream)
   (finish-output stream))
 
+(defun %wait-for-connection (listener seconds)
+  "True once LISTENER has a connection to accept, NIL after SECONDS. Asks
+   again when WAIT-FOR-INPUT returns early with nothing ready: usocket's CCL
+   select returns at once when a signal interrupts it (EINTR), and CCL
+   signals threads for GC and interrupts, so one call often came back empty
+   before the client connected (#101)."
+  (let ((deadline (+ (get-internal-real-time)
+                     (* seconds internal-time-units-per-second))))
+    (loop
+      (let ((left (/ (- deadline (get-internal-real-time))
+                     internal-time-units-per-second)))
+        (when (<= left 0)
+          (return nil))
+        (when (usocket:wait-for-input listener :timeout left :ready-only t)
+          (return t))))))
+
 (defun %serve-tls-proxy (listener record cert requests)
   "Serve one connection on LISTENER, filling RECORD. CERT names the proxy's
    certificate (tests/certs/CERT.crt). Through a CONNECT tunnel, answer
@@ -120,7 +136,7 @@
   (let ((conn nil))
     (unwind-protect
          (handler-case
-             (when (usocket:wait-for-input listener :timeout 10 :ready-only t)
+             (when (%wait-for-connection listener 10)
                (setf conn (usocket:socket-accept listener :element-type '(unsigned-byte 8))
                      (%pr-accepted record) t)
                (ignore-errors (setf (usocket:socket-option conn :receive-timeout) 10))
@@ -299,6 +315,14 @@
 (deftest https-proxy-bad-certificate-sends-nothing
   "A proxy certificate that fails verification ends the request with
    HTTP-TLS-ERROR before any octet of the request goes out (#53)."
+  ;; The fixture's cl+ssl server stream reports the aborted handshake with
+  ;; the variadic ERR_set_error, and CFFI on CCL darwin-arm64 passes variadic
+  ;; arguments in registers: the process crashes in OpenSSL's printf
+  ;; (egao1980/cl-stack-systems#104). The client side under test does not
+  ;; make that call.
+  #+(and ccl darwinarm64-target)
+  (skip "CFFI varargs on CCL darwin-arm64 crash the TLS fixture (cl-stack-systems#104)")
+  #-(and ccl darwinarm64-target)
   (dolist (url '("http://origin.test/path" "https://origin.test/path"))
     (testing (format nil "~A: certificate for another host (origin.test)" url)
       (multiple-value-bind (port thread record listener) (%start-tls-proxy :cert "origin")
