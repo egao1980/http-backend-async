@@ -30,6 +30,21 @@
   (when (http-backend-async::ensure-http2)
     (ok (equal '("h2" "http/1.1") (http-backend-async::alpn-offer :auto)))))
 
+(deftest http2-client-package-alone-is-not-loaded
+  "http2/server creates the HTTP2/CLIENT package (shared package file) without
+   loading the client: ENSURE-HTTP2 must still load http2/client (ws-parity#8)."
+  (let ((pkg (make-package (symbol-name (gensym "FAKE-HTTP2-CLIENT-")) :use nil)))
+    (unwind-protect
+         (progn
+           (ok (not (http-backend-async::%http2-client-loaded-p pkg))
+               "package with no CLIENT-STREAM symbol")
+           (intern "CLIENT-STREAM" pkg)
+           (ok (not (http-backend-async::%http2-client-loaded-p pkg))
+               "CLIENT-STREAM symbol but no class"))
+      (delete-package pkg)))
+  (ok (not (http-backend-async::%http2-client-loaded-p
+            (symbol-name (gensym "NO-SUCH-PACKAGE-"))))))
+
 (deftest http2-streaming-hooks-feed-data
   (let* ((s (make-instance 'async-h2-stream-hooks))
          (got nil))

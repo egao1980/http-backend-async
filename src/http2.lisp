@@ -17,14 +17,24 @@
   "T once http2/client loaded, :UNAVAILABLE once it could not be (not retried).")
 (defvar *h2-classes-ready* nil)
 
+(defun %http2-client-loaded-p (&optional (package :http2/client))
+  "True when http2/client's code is loaded (its CLIENT-STREAM class exists)."
+  (let* ((pkg (find-package package))
+         (sym (and pkg (find-symbol "CLIENT-STREAM" pkg))))
+    (and sym (find-class sym nil) t)))
+
 (defun ensure-http2 ()
   "Load http2/client (soft) and define async stream classes. Returns T when available.
 
    Load ASDF http2/client (secondary), not the umbrella http2 system.
-   CI :with is the registry package http2."
+   CI :with is the registry package http2.
+
+   The HTTP2/CLIENT package alone does not mean the client is loaded: http2's
+   shared package file defines it, so http2/server (e.g. an H2 server in the
+   same image) creates it with no CLIENT-STREAM class."
   (unless *http2-loaded*
     (setf *http2-loaded*
-          (if (or (find-package :http2/client)
+          (if (or (%http2-client-loaded-p)
                   (ignore-errors (asdf:load-system "http2/client") t))
               t
               ;; a failed load is not retried on every request
