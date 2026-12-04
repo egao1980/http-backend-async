@@ -1,12 +1,12 @@
 (defsystem "http-backend-async"
-  :version "0.2.35"
+  :version "0.2.36"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "egao1980"
   :license "MIT"
-  :depends-on ((:version "http-protocol" "0.4.6")
+  :depends-on ((:version "http-protocol" "0.5.0")
                (:version "event-protocol" "0.2.2")
                "ws-protocol"
-               "http-encoding-chipz"
+               (:version "http-encoding-chipz" "0.1.2")
                "quri"
                "fast-http"
                "babel"
@@ -50,7 +50,9 @@
 
 (defsystem "http-backend-async/tests"
   :depends-on ("http-backend-async" "rove" "bordeaux-threads" "usocket" "ws-protocol"
-               "trivial-gray-streams")
+               "trivial-gray-streams"
+               ;; encoded-stream-test: br next to gzip, and the flushed fixtures
+               "http-encoding-brotli" "compression-protocol/testing")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -69,6 +71,7 @@
                (:file "timeout-test")
                (:file "live-stream-test")
                (:file "close-delimited-test")
+               (:file "encoded-stream-test")
                (:file "framing-test")
                (:file "error-response-test")
                (:file "http2-test")
