@@ -85,26 +85,20 @@ jobs:
     env:
       HTTP_ASYNC_EVENT_BACKEND: libuv
       HTTP_ASYNC_LIVE: "1"
-      CL_REPOSITORY_LISP: ccl-bin
+      CL_REPOSITORY_LISP: ccl-bin/1.14
     steps:
       - uses: actions/checkout@v5
       - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
         with:
           sbcl-version: ${{ env.SBCL_VERSION }}
           roswell-version: ${{ env.ROSWELL_VERSION }}
-      - name: CCL
-        run: |
-          set -euo pipefail
-          probe() { ros -L ccl-bin -e '(format t "~&lisp ~A ~A~%" (lisp-implementation-type) (lisp-implementation-version))' -q </dev/null; }
-          if ! probe; then
-            [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] \
-              || { echo "::error::no ccl-bin on this self-hosted runner"; exit 1; }
-            ros install ccl-bin
-            probe
-          fi
+          # Named with its version: plain `ros -L ccl-bin` reads ccl-bin.version
+          # from Roswell's config, which the self-hosted Mac shares
+          # (cl-repository#316). Installed on a hosted runner only.
+          lisp: ${{ env.CL_REPOSITORY_LISP }}
       - name: Test in CCL
         run: |
           set -euo pipefail
           : "${CL_REPOSITORY_DEST:?}"
           client="${CL_REPOSITORY_CLIENT_DIR:-$(ls -d "$CL_REPOSITORY_DEST"/cl-oci-*/ | sort -V | tail -1)}"
-          ros -L ccl-bin +Q -- "${client%/}/roswell/cl-repo.ros" test </dev/null
+          ros -L "$CL_REPOSITORY_LISP" +Q -- "${client%/}/roswell/cl-repo.ros" test </dev/null
