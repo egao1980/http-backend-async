@@ -134,15 +134,38 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
   (when fn
     (ignore-errors (funcall fn))))
 
+(defun %async-body-pending-error (s)
+  "Lock held. The condition a read of S signals now, or NIL. A
+   TLS-RAGGED-EOF-ERROR (#94) waits until the queued octets are read: it
+   stands where the body ended, and CONTINUE then makes that end an EOF."
+  (let ((e (async-body-error s)))
+    (when (and e
+               (not (and (typep e 'tls-ragged-eof-error)
+                         (async-body-open-p s)
+                         (async-body-chunks s))))
+      e)))
+
+(defun %async-body-signal (s condition)
+  "Signal CONDITION for a read of S, outside its lock. Returns only when
+   CONDITION is a TLS-RAGGED-EOF-ERROR and a handler invoked CONTINUE: the
+   body ends there (later reads see EOF) and the result is T."
+  (unless (typep condition 'tls-ragged-eof-error)
+    (error condition))
+  (when (%signal-ragged-eof condition)
+    (bt:with-lock-held ((async-body-lock s))
+      (when (eq (async-body-error s) condition)
+        (setf (async-body-error s) nil)))
+    t))
+
 (defmethod trivial-gray-streams:stream-read-byte ((s async-body-input-stream))
   (let ((space nil)
+        (err nil)
         (result :eof))
     (bt:with-lock-held ((async-body-lock s))
       (%async-body-wait s)
-      (when (async-body-error s)
-        (error (async-body-error s)))
+      (setf err (%async-body-pending-error s))
       (let ((chunks (async-body-chunks s)))
-        (when (and chunks (async-body-open-p s))
+        (when (and chunks (not err) (async-body-open-p s))
           (let* ((chunk (car chunks))
                  (pos (async-body-chunk-pos s)))
             (setf result (aref chunk pos))
@@ -153,6 +176,8 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
                       (async-body-chunk-pos s) 0)
                 (setf (async-body-chunk-pos s) pos))
             (setf space (%async-body-take-space s))))))
+    (when err
+      (%async-body-signal s err))
     (%async-body-signal-space space)
     result))
 
@@ -181,13 +206,18 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
         (end (or end (length seq))))
     (loop while (< pos end)
           do (let ((space nil)
+                   (err nil)
                    (before pos))
                (bt:with-lock-held ((async-body-lock s))
                  (%async-body-wait s)
-                 (when (async-body-error s)
-                   (error (async-body-error s)))
-                 (setf pos (%async-body-take s seq pos end)
-                       space (%async-body-take-space s)))
+                 (setf err (%async-body-pending-error s))
+                 (unless err
+                   (setf pos (%async-body-take s seq pos end)
+                         space (%async-body-take-space s))))
+               (when err
+                 ;; CONTINUE: the body ends here
+                 (%async-body-signal s err)
+                 (return))
                (%async-body-signal-space space)
                (when (= pos before)
                  (return))))
@@ -203,13 +233,16 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
    loop thread has already queued. Waiting for a full buffer would deadlock a
    duplex peer (gRPC bidi) that is itself waiting for our next frame."
   (let ((pos 0)
+        (err nil)
         (space nil))
     (bt:with-lock-held ((async-body-lock s))
       (%async-body-wait s)
-      (when (async-body-error s)
-        (error (async-body-error s)))
-      (setf pos (%async-body-take s buffer 0 (length buffer))
-            space (%async-body-take-space s)))
+      (setf err (%async-body-pending-error s))
+      (unless err
+        (setf pos (%async-body-take s buffer 0 (length buffer))
+              space (%async-body-take-space s))))
+    (when err
+      (%async-body-signal s err))
     (%async-body-signal-space space)
     pos))
 

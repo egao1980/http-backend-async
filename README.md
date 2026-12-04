@@ -72,6 +72,24 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
   sent again on a new one; a POST is not.
 - A response cut off by EOF is `http-protocol:http-incomplete-response`, a
   connection error: `:retry` resends an idempotent request.
+- Ragged TLS EOF (#94): by default a TCP close without a TLS `close_notify`
+  ends a close-delimited HTTPS body (no `Content-Length`, not chunked) like a
+  clean close, as Python's `ssl` (`suppress_ragged_eofs`), requests and
+  urllib3 do. Anyone on the path can cut such a body short. A client made
+  with `:strict-tls-eof t` (or `:defaults '(:strict-tls-eof t)`; the default
+  for clients without the key is `*strict-tls-eof*`, NIL) fails it with
+  `tls-ragged-eof-error`, an `http-tls-error` and an
+  `http-incomplete-response` (so `:retry` resends an idempotent request on
+  its read budget). A body that ends with `close_notify` is accepted in both
+  modes, and framed bodies cut short stay `http-incomplete-response`.
+  Restart `continue` accepts the body as it is: a blocking `send` then
+  returns the response (`tls-ragged-eof-error-response`), a `:want-stream`
+  body reads EOF where it ended (its queued octets are read first).
+
+  ```lisp
+  (handler-bind ((http-backend-async:tls-ragged-eof-error #'continue))
+    (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
+  ```
 
 ## Use
 

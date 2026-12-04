@@ -40,6 +40,9 @@
                 #:update-io)
   (:import-from #:alexandria #:when-let)
   (:export #:async-backend
+           #:*strict-tls-eof*
+           #:tls-ragged-eof-error
+           #:tls-ragged-eof-error-response
            #:make-async-backend
            #:*event-backend-maker*
            #:*async-body-queue-limit*

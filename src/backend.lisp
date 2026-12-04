@@ -22,6 +22,27 @@
   (declare (ignore backend))
   '(:http/1.1 :http/2))
 
+(defmethod make-http-client ((backend async-backend) &rest keys
+                             &key (strict-tls-eof nil strict-p) defaults
+                             &allow-other-keys)
+  "As the protocol method, plus :STRICT-TLS-EOF (#94). T: a close-delimited
+   HTTPS body (no Content-Length, not chunked) that ends with a TCP close and
+   no TLS close_notify fails with TLS-RAGGED-EOF-ERROR. NIL: it is accepted
+   as complete, as Python requests / urllib3 do. Omitted: *STRICT-TLS-EOF*,
+   read when a request starts. Kept in HTTP-CLIENT-DEFAULTS, so
+   :DEFAULTS (:STRICT-TLS-EOF T) says the same."
+  (if strict-p
+      (apply #'call-next-method backend
+             :defaults (list* :strict-tls-eof (and strict-tls-eof t)
+                              (alexandria:remove-from-plist defaults :strict-tls-eof))
+             (alexandria:remove-from-plist keys :strict-tls-eof :defaults))
+      (call-next-method)))
+
+(defun client-strict-tls-eof-p (client)
+  "CLIENT's :STRICT-TLS-EOF, else *STRICT-TLS-EOF*."
+  (let ((defaults (and client (http-client-defaults client))))
+    (getf defaults :strict-tls-eof *strict-tls-eof*)))
+
 (defvar *soft-encodings-tried* nil
   "T once MAKE-ASYNC-BACKEND has tried the optional encoding systems.")
 
@@ -295,7 +316,8 @@ reader never waits on a request that no longer runs.")
          ;; Usocket path (dexador-usocket): URL or NIL (direct).
          ;; SYSTEM-AUTOMATIC-P / PAC/WPAD is WinHTTP-only — ignored here.
          (proxy-url (resolve-proxy proxy-cfg uri))
-         (pool (effective-connection-pool client)))
+         (pool (effective-connection-pool client))
+         (strict-tls-eof-p (client-strict-tls-eof-p client)))
     (multiple-value-bind (host port scheme) (%uri-host-port uri)
       (multiple-value-bind (event-backend event-loop) (%ensure-event-context)
         (let* ((https (string-equal scheme "https"))
@@ -990,6 +1012,33 @@ reader never waits on a request that no longer runs.")
                            :decompress (http-request-decompress request))
                         (follow-redirect status headers* body* set-cookies
                                          final-url))))))
+               (ragged-close-delimited-p ()
+                 "Strict TLS EOF (#94): this HTTPS body was close-delimited
+                  and its connection ended without a close_notify."
+                 (and strict-tls-eof-p https tls
+                      (funcall close-delimited-fn)
+                      (tls-session-ragged-eof-p tls)))
+               (fail-ragged-eof ()
+                 "Fail with TLS-RAGGED-EOF-ERROR. A body read whole goes
+                  with it as the response it would have been, for the
+                  CONTINUE restart; a streamed one is already the caller's."
+                 (fail (make-condition
+                        'tls-ragged-eof-error
+                        :octets response-octets-seen
+                        :response
+                        (unless streaming-final-p
+                          (let* ((final-url (quri:render-uri uri))
+                                 (set-cookies (merge-response-cookies
+                                               cookie-jar final-url hdrs)))
+                            (multiple-value-bind (body* headers*)
+                                (apply-response-content-encoding
+                                 (coerce body '(simple-array (unsigned-byte 8) (*)))
+                                 hdrs
+                                 :decompress (http-request-decompress request))
+                              (make-hop-response
+                               (fast-http:http-status http) headers* body*
+                               set-cookies final-url
+                               :history-for-final (reverse history))))))))
                (call-on-loop (fn)
                  "Run FN on the loop thread (WAKE-CALL when the backend has it)."
                  (let ((wc (find-symbol "WAKE-CALL" :event-protocol)))
@@ -1569,13 +1618,16 @@ reader never waits on a request that no longer runs.")
                        ((zerop n)
                         ;; EOF: an empty octet vector (fast-http rejects a T vector #())
                         (funcall parse! (make-array 0 :element-type '(unsigned-byte 8)))
-                        (if (funcall finishedp)
-                            (finish-response)
-                            ;; Typed (#64): HTTP-RETRY resends an idempotent
-                            ;; request whose response was cut off.
-                            (fail (make-condition
-                                   'http-incomplete-response
-                                   :octets response-octets-seen)))
+                        (cond
+                          ((not (funcall finishedp))
+                           ;; Typed (#64): HTTP-RETRY resends an idempotent
+                           ;; request whose response was cut off.
+                           (fail (make-condition
+                                  'http-incomplete-response
+                                  :octets response-octets-seen)))
+                          ((ragged-close-delimited-p)
+                           (fail-ragged-eof))
+                          (t (finish-response)))
                         (return))
                        (t
                         (incf response-octets-seen n)

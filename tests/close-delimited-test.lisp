@@ -101,10 +101,12 @@
 (defmacro with-close-delimited-origin ((url-var &rest options) &body body)
   `(call-with-close-delimited-origin (lambda (,url-var) ,@body) ,@options))
 
-(defun %close-delimited-get (url &key want-stream (timeout '(:connect 5 :read 5)))
+(defun %close-delimited-get (url &key want-stream (timeout '(:connect 5 :read 5))
+                                   client-args)
   "Blocking GET with no event loop bound, TLS unverified (a loopback test
-   certificate). → the response; a live body is read to EOF into it."
-  (let* ((client (make-http-client *http-backend* :verify nil))
+   certificate). CLIENT-ARGS: more MAKE-HTTP-CLIENT arguments. → the
+   response; a live body is read to EOF into it."
+  (let* ((client (apply #'make-http-client *http-backend* :verify nil client-args))
          (res (let ((event-protocol:*event-backend* nil)
                     (event-protocol:*event-loop* nil))
                 (http:request :get url :timeout timeout :want-stream want-stream
@@ -257,3 +259,128 @@
                      (error (e) e))))
           (ok (typep res 'http-incomplete-response)
               (format nil "~S: ~A" (type-of res) res)))))))
+
+;;; #94: :STRICT-TLS-EOF T. A ragged EOF (TCP close, no close_notify) on a
+;;; close-delimited HTTPS body is TLS-RAGGED-EOF-ERROR; a close_notify still
+;;; ends the body cleanly. Without the option see
+;;; CLOSE-DELIMITED-HTTPS-BODY-SURVIVES-PAUSES above.
+
+(defun %strict-get (url &key want-stream (client-args '(:strict-tls-eof t)))
+  "%CLOSE-DELIMITED-GET → the response, or the condition it signalled."
+  (handler-case (%close-delimited-get url :want-stream want-stream
+                                          :client-args client-args)
+    (error (e) e)))
+
+(deftest-parametrize strict-tls-eof-ragged-close-delimited-fails
+    ((want-stream how)
+     (nil :option)
+     (t :option)
+     (nil :defaults)
+     (nil :special))
+  (with-async-test (eb el hb)
+    (declare (ignore eb el))
+    (let ((*http-backend* hb))
+      (with-close-delimited-origin (url :tls t :close-notify nil
+                                        :serve-args (list :gap 0.05))
+        (let ((res (let ((*strict-tls-eof* (eq how :special)))
+                     (%strict-get url :want-stream want-stream
+                                      :client-args
+                                      (ecase how
+                                        (:option '(:strict-tls-eof t))
+                                        (:defaults '(:defaults (:strict-tls-eof t)))
+                                        (:special '()))))))
+          (ok (typep res 'tls-ragged-eof-error)
+              (format nil "~S: ~A" (type-of res) res))
+          (ok (typep res 'http-tls-error))
+          (ok (typep res 'http-incomplete-response))
+          (when (typep res 'tls-ragged-eof-error)
+            (ok (plusp (http-incomplete-response-octets res)))
+            (if want-stream
+                (ok (null (tls-ragged-eof-error-response res)))
+                (ok (equal (%close-delimited-text)
+                           (babel:octets-to-string
+                            (response-body (tls-ragged-eof-error-response res))
+                            :encoding :utf-8))))))))))
+
+(deftest-parametrize strict-tls-eof-option-off-accepts-ragged
+    ((want-stream)
+     (nil)
+     (t))
+  ;; :STRICT-TLS-EOF NIL wins over a true *STRICT-TLS-EOF*.
+  (with-async-test (eb el hb)
+    (declare (ignore eb el))
+    (let ((*http-backend* hb)
+          (*strict-tls-eof* t))
+      (with-close-delimited-origin (url :tls t :close-notify nil
+                                        :serve-args (list :gap 0.05))
+        (let ((res (%strict-get url :want-stream want-stream
+                                    :client-args '(:strict-tls-eof nil))))
+          (ok (typep res 'http-response) (format nil "~A" res))
+          (when (typep res 'http-response)
+            (ok (equal (%close-delimited-text)
+                       (babel:octets-to-string (response-body res)
+                                               :encoding :utf-8)))))))))
+
+(deftest-parametrize strict-tls-eof-close-notify-accepted
+    ((strict want-stream)
+     (t nil)
+     (t t)
+     (nil nil)
+     (nil t))
+  (with-async-test (eb el hb)
+    (declare (ignore eb el))
+    (let ((*http-backend* hb))
+      (with-close-delimited-origin (url :tls t :close-notify t
+                                        :serve-args (list :gap 0.05))
+        (let ((res (%strict-get url :want-stream want-stream
+                                    :client-args (list :strict-tls-eof strict))))
+          (ok (typep res 'http-response) (format nil "~A" res))
+          (when (typep res 'http-response)
+            (ok (equal (%close-delimited-text)
+                       (babel:octets-to-string (response-body res)
+                                               :encoding :utf-8))
+                (format nil "strict=~A want-stream=~A" strict want-stream))))))))
+
+(deftest-parametrize strict-tls-eof-continue-accepts-body
+    ((want-stream)
+     (nil)
+     (t))
+  ;; CONTINUE takes the body as it is: the response from a blocking SEND, an
+  ;; EOF where a streamed body ended.
+  (with-async-test (eb el hb)
+    (declare (ignore eb el))
+    (let ((*http-backend* hb)
+          (continued 0))
+      (with-close-delimited-origin (url :tls t :close-notify nil
+                                        :serve-args (list :gap 0.05))
+        (let ((res (handler-case
+                       (handler-bind ((tls-ragged-eof-error
+                                        (lambda (c)
+                                          (incf continued)
+                                          (continue c))))
+                         (%close-delimited-get url :want-stream want-stream
+                                                   :client-args '(:strict-tls-eof t)))
+                     (error (e) e))))
+          (ok (= 1 continued) (format nil "~D CONTINUEs" continued))
+          (ok (typep res 'http-response) (format nil "~A" res))
+          (when (typep res 'http-response)
+            (ok (= 200 (response-status res)))
+            (ok (equal (%close-delimited-text)
+                       (babel:octets-to-string (response-body res)
+                                               :encoding :utf-8)))))))))
+
+(deftest strict-tls-eof-leaves-other-bodies-alone
+  ;; Cleartext close-delimited: no TLS, nothing to check. A framed HTTPS body
+  ;; cut short is still HTTP-INCOMPLETE-RESPONSE, not the ragged-EOF error.
+  (with-async-test (eb el hb)
+    (declare (ignore eb el))
+    (let ((*http-backend* hb))
+      (with-close-delimited-origin (url :serve-args (list :gap 0.05))
+        (let ((res (%strict-get url)))
+          (ok (typep res 'http-response) (format nil "~A" res))))
+      (with-close-delimited-origin (url :tls t :close-notify nil
+                                        :serve-args (list :gap 0.05
+                                                          :content-length 4096))
+        (let ((res (%strict-get url)))
+          (ok (typep res 'http-incomplete-response) (format nil "~A" res))
+          (ng (typep res 'tls-ragged-eof-error)))))))

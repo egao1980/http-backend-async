@@ -31,7 +31,11 @@
   (out nil)           ; ciphertext drained from WBIO, not yet through TRANSPORT
   (out-pos 0 :type fixnum)
   (written nil)       ; SSL_write count whose ciphertext still waits in OUT
-  (scratch nil))       ; cl+ssl buffer for BIO_read / BIO_write
+  (scratch nil)       ; cl+ssl buffer for BIO_read / BIO_write
+  ;; T once a read met the end of the connection without a TLS close_notify
+  ;; alert (a "ragged" EOF, #94): the peer, or anyone on the path, closed
+  ;; TCP. A clean close_notify leaves it NIL.
+  (ragged-eof-p nil :type boolean))
 
 (defun %set-alpn-protos (handle protocols)
   "Offer ALPN PROTOCOLS on SSL* HANDLE (cl+ssl wire format)."
@@ -188,6 +192,12 @@
                    :message (format nil "BIO_write took ~A of ~A octets" written n))))
         :ok)))))
 
+(defun %ragged-eof (session)
+  "A read on SESSION met a TCP close without close_notify: note it on the
+   session (TLS-SESSION-RAGGED-EOF-P) and return EOF, (values :eof 0)."
+  (setf (tls-session-ragged-eof-p session) t)
+  (values :eof 0))
+
 (defun %tunnel-step (session func args)
   "%SSL-STEP for a tunneled SESSION. Ciphertext the SSL* writes goes out
    through the transport; ciphertext it waits for comes in from it.
@@ -220,12 +230,13 @@
               (let ((status (%tunnel-fill session)))
                 (case status
                   (:ok nil)
-                  (:eof (return (values :eof 0)))
+                  ;; the transport ended under us: no close_notify came
+                  (:eof (return (%ragged-eof session)))
                   (t (return (values status ret)))))))
            ((eql err cl+ssl::+ssl-error-zero-return+)
             (return (values :eof 0)))
            ((and (eql err cl+ssl::+ssl-error-syscall+) (zerop ret))
-            (return (values :eof 0)))
+            (return (%ragged-eof session)))
            ((eql err cl+ssl::+ssl-error-syscall+)
             (error 'tls-connection-error
                    :message (format nil "SSL syscall error ret=~A (tunnel)" ret)))
@@ -264,7 +275,10 @@
    as Python's ssl (suppress_ragged_eofs) and so requests / urllib3 take it.
    A truncation stays visible where framing exists: a Content-Length or
    chunked body cut short fails as HTTP-INCOMPLETE-RESPONSE. Only a
-   close-delimited body (#89) has no other end to check.
+   close-delimited body (#89) has no other end to check: the session keeps
+   TLS-SESSION-RAGGED-EOF-P, and a client made with :STRICT-TLS-EOF T fails
+   such a body with TLS-RAGGED-EOF-ERROR (#94). SSL_ERROR_ZERO_RETURN, a
+   clean close_notify, leaves the flag NIL.
 
    The thread's OpenSSL error queue is cleared before the call, as
    SSL_get_error requires: a stale entry must not decide this result."
@@ -285,14 +299,14 @@
            (#.cl+ssl::+ssl-error-zero-return+ (values :eof 0))
            (#.cl+ssl::+ssl-error-syscall+
             (if (zerop ret)
-                (values :eof 0)
+                (%ragged-eof session)
                 (error 'tls-connection-error
                        :message (format nil "SSL syscall error ret=~A" ret))))
            (t
             (if (and (eql err cl+ssl::+ssl-error-ssl+)
                      (eq func #'cl+ssl::ssl-read)
                      (%ssl-unexpected-eof-p))
-                (values :eof 0)
+                (%ragged-eof session)
                 (handler-case
                     (cl+ssl::ssl-signal-error handle func err ret)
                   (error (e)

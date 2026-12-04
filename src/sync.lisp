@@ -160,6 +160,16 @@
   (when (and seconds (plusp seconds))
     (sleep seconds)))
 
+(defun %raise-send-failure (condition)
+  "Signal CONDITION, the reason SEND gives up. A TLS-RAGGED-EOF-ERROR that
+   carries its response (#94) is signalled with a CONTINUE restart: → that
+   response when a handler invokes it."
+  (if (and (typep condition 'tls-ragged-eof-error)
+           (tls-ragged-eof-error-response condition)
+           (%signal-ragged-eof condition))
+      (tls-ragged-eof-error-response condition)
+      (error condition)))
+
 (defmethod send ((backend async-backend) client request &key)
   "Blocking send: await SEND-ASYNC with HTTP-RETRY backoff."
   (let* ((retry (effective-retry request client))
@@ -191,8 +201,8 @@
                                     (http-request-method request)
                                     :condition e)
               (%sleep-retry (retry-delay-seconds retry attempt))
-              (error e))))
+              (return-from send (%raise-send-failure e)))))
       (when (>= (1- attempt) (retry-total retry))
         (if last-condition
-            (error last-condition)
+            (return-from send (%raise-send-failure last-condition))
             (return-from send last-response))))))
