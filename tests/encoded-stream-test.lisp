@@ -88,8 +88,10 @@
              (format nil "~A: each event reached the reader before the next was sent (~D stalls)"
                      coding (gate-origin-stalls origin)))
          (let ((sent (reverse (gate-origin-sent origin))))
+           ;; event 1 is stamped before its ack and block 2 after it, so the
+           ;; times may be equal on a coarse clock, never reversed
            (ok (and (second seen) (second sent)
-                    (< (cdr (first seen)) (cdr (second sent))))
+                    (<= (cdr (first seen)) (cdr (second sent))))
                (format nil "~A: event 1 read at ~,3F s, block 2 sent at ~,3F s"
                        coding (cdr (first seen)) (cdr (second sent)))))
          (ok (%wait-until (lambda () (null (%pump-threads))) 3)
