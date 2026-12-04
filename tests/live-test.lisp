@@ -76,8 +76,7 @@
 (deftest live-default-accept-encoding-gzip
   "requests default_headers include gzip — /gzip must still decode."
   (with-live (eb el)
-    (ignore-errors (asdf:load-system "http-encoding-brotli"))
-    (ignore-errors (asdf:load-system "http-encoding-zstd"))
+    ;; brotli loads with this system; MAKE-ASYNC-BACKEND loads zstd when installed.
     (let* ((res (%await-promise
                  (get-async (%live-url "/gzip")
                             :accept-encoding :default
@@ -91,7 +90,7 @@
 (deftest live-decompress-brotli-optional
   "requests FAQ: br when brotli available — CDN origin (httpbin has no /brotli)."
   (with-live (eb el)
-    (unless (ignore-errors (asdf:load-system "http-encoding-brotli") t)
+    (unless (asdf:component-loaded-p "http-encoding-brotli")
       (skip "http-encoding-brotli not available (like requests without brotli pkg)"))
     (unless (content-coding-supported-p :br)
       (skip "br coding not registered"))

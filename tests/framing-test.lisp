@@ -73,10 +73,6 @@
 (defmacro with-raw-origin ((url-var responder &rest options) &body body)
   `(call-with-raw-origin (lambda (,url-var) ,@body) ,responder ,@options))
 
-(defun %body-text (res)
-  (babel:octets-to-string (coerce (response-body res) '(vector (unsigned-byte 8)))
-                          :encoding :utf-8 :errorp nil))
-
 (defun %raw-request (method url &key want-stream)
   "Blocking METHOD request with no event loop bound. → the response; a live
    body is read to EOF into it."

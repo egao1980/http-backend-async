@@ -12,7 +12,9 @@
 (defun ensure-fast-websocket ()
   (or *fast-websocket-loaded*
       (setf *fast-websocket-loaded*
-            (and (ignore-errors (asdf:load-system "fast-websocket") t) t))))
+            (and (or (asdf:component-loaded-p "fast-websocket")
+                     (ignore-errors (asdf:load-system "fast-websocket") t))
+                 t))))
 
 (defmethod backend-ws-transports ((backend async-backend))
   "RFC 8441 Extended CONNECT when http2/client + fast-websocket load."

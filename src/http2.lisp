@@ -128,6 +128,17 @@
     (when client-done
       (signal client-done :result stream))))
 
+;;; ASYNC-H2-CLIENT-CONNECTION is made at run time (its superclass is http2's
+;;; VANILLA-CLIENT-CONNECTION, known only once http2/client loads). Its readers
+;;; are declared here, so code compiled before then calls a known function.
+(defgeneric h2-enable-connect-protocol-p (connection)
+  (:documentation "True once the peer sent SETTINGS_ENABLE_CONNECT_PROTOCOL=1
+   (RFC 8441). Methods come from ASYNC-H2-CLIENT-CONNECTION."))
+
+(defgeneric h2-connection-goaway-p (connection)
+  (:documentation "True once the peer sent GOAWAY. Methods come from
+   ASYNC-H2-CLIENT-CONNECTION."))
+
 (defun %ensure-h2-classes ()
   "CLIENT-STREAM + header/body collectors — no utf8/gzip mixins (CE is ours).
    Also define ASYNC-H2-CLIENT-CONNECTION to track RFC 8441 SETTINGS."
@@ -199,6 +210,7 @@
       (when do-goaway
         (eval `(defmethod ,do-goaway ((connection async-h2-client-connection)
                                        error-code last-stream-id debug-data)
+                 (declare (ignore error-code last-stream-id debug-data))
                  (setf (h2-connection-goaway-p connection) t)
                  (call-next-method)))))))
 
@@ -320,8 +332,12 @@
 
 (defun h2-session-enable-connect-protocol-p (session)
   "True if peer advertised SETTINGS_ENABLE_CONNECT_PROTOCOL=1 (RFC 8441)."
-  (let ((conn (async-h2-session-connection session)))
-    (and (typep conn 'async-h2-client-connection)
+  ;; The class exists only after %ENSURE-H2-CLASSES: look it up at run time,
+  ;; not as a type name the compiler must know.
+  (let ((conn (async-h2-session-connection session))
+        (class (find-class 'async-h2-client-connection nil)))
+    (and class
+         (typep conn class)
          (h2-enable-connect-protocol-p conn))))
 
 (defun %h2-parse-frame-header-fn ()
