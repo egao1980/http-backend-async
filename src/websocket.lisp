@@ -11,10 +11,10 @@
 
 (defun ensure-fast-websocket ()
   (or *fast-websocket-loaded*
-      (setf *fast-websocket-loaded*
-            (and (or (asdf:component-loaded-p "fast-websocket")
-                     (ignore-errors (asdf:load-system "fast-websocket") t))
-                 t))))
+      (with-soft-load-lock ()
+        (or *fast-websocket-loaded*
+            (setf *fast-websocket-loaded*
+                  (soft-load-system "fast-websocket"))))))
 
 (defmethod backend-ws-transports ((backend async-backend))
   "RFC 8441 Extended CONNECT when http2/client + fast-websocket load."
@@ -38,6 +38,10 @@
 
 (defun %ensure-h2-ws-stream-class ()
   "CLIENT-STREAM that queues DATA for RFC 6455 parsing."
+  (with-soft-load-lock ()
+    (%ensure-h2-ws-stream-class-1)))
+
+(defun %ensure-h2-ws-stream-class-1 ()
   (ensure-http2)
   (let ((client-stream (find-symbol "CLIENT-STREAM" :http2/client))
         (header-m (find-symbol "HEADER-COLLECTING-MIXIN" :http2/core))
@@ -690,6 +694,10 @@
 (defun %connect-on-group (group backend client url transport)
   "Blocking CONNECT on GROUP's I/O loop (#105): the connection lives on it,
    no thread of its own."
+  ;; load on this thread, not on the I/O thread (#107)
+  (ensure-http2)
+  (ensure-fast-websocket)
+  (ignore-errors (%ensure-h2-ws-stream-class)) ; connect-async reports a missing one
   (let* ((worker (%group-pick-worker group nil))
          (lock (bt:make-lock "async-ws-connect"))
          (cv (bt:make-condition-variable :name "async-ws-connect"))

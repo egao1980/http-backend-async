@@ -86,12 +86,13 @@ once per image. An absent or broken system is skipped. Later calls do not
 touch ASDF, so making a backend inside a running operation (a test-op, a
 program) gives no recursive-operate warnings."
   (unless *soft-encodings-tried*
-    (setf *soft-encodings-tried* t)
-    (dolist (name +soft-encoding-systems+)
-      (unless (asdf:component-loaded-p name)
-        (ignore-errors
-         (when (asdf:find-system name nil)
-           (asdf:load-system name)))))))
+    ;; Under the lock, flag set after the loads: a second thread waits for
+    ;; them instead of sending while ASDF still runs (#107).
+    (with-soft-load-lock ()
+      (unless *soft-encodings-tried*
+        (dolist (name +soft-encoding-systems+)
+          (soft-load-system name))
+        (setf *soft-encodings-tried* t)))))
 
 (defun make-async-backend ()
   "→ a new ASYNC-BACKEND. chipz (gzip / deflate) and TLS load with this system;

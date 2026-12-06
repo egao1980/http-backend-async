@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.3.1"
+  :version "0.3.2"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "egao1980"
   :license "MIT"
@@ -33,6 +33,7 @@
   :pathname "src"
   :components ((:file "package")
                (:file "conditions")
+               (:file "soft-load")
                (:file "pool")
                (:file "socket")
                (:file "socks")
@@ -85,6 +86,7 @@
                (:file "ipv6-host-test")
                (:file "shared-loop-bench")
                (:file "shared-loop-test")
+               (:file "soft-load-test")
                (:file "websocket-test")
                (:file "live-test"))
   :perform (test-op (o c)
