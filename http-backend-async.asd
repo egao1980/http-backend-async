@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.3.0"
+  :version "0.3.1"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "egao1980"
   :license "MIT"
@@ -82,6 +82,7 @@
                (:file "error-response-test")
                (:file "http2-test")
                (:file "h2-mux-test")
+               (:file "ipv6-host-test")
                (:file "shared-loop-bench")
                (:file "shared-loop-test")
                (:file "websocket-test")
