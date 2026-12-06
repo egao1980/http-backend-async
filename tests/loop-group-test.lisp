@@ -104,8 +104,8 @@
 
 (deftest group-throughput-beats-one-io-thread
   "8 caller threads: a group of 4 I/O threads runs more requests/s than a
-   group of 1 (#108). Relative, best of 5 rounds taken in turn (a load spike
-   on a shared CI machine hits both sides): CI machines are noisy."
+   group of 1 (#108). Relative: the median of 7 back-to-back pairs (CI machines are noisy),
+   and only when 4 threads can run at once now."
   (unless-ccl
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
@@ -114,7 +114,7 @@
           (skip (format nil "4 threads spin only ~,1Fx faster than 1: a busy machine" speedup))
           (let ((c1 (make-http-client hb :io-threads 1 :timeout 10))
                 (c4 (make-http-client hb :io-threads 4 :timeout 10))
-                (one 0) (four 0))
+                (one 0) (four 0) (ratios '()))
             (flet ((rate (client)
                      (multiple-value-bind (ok secs) (%hammer hb client origin 8 250)
                        (if (= ok 2000) (/ ok secs) 0))))
@@ -122,14 +122,21 @@
                    (progn
                      (%hammer hb c1 origin 8 50) ; warm: connections
                      (%hammer hb c4 origin 8 50)
-                     (dotimes (i 5)
-                       (setf one (max one (rate c1))
-                             four (max four (rate c4))))
-                     (format t "~&    group bench: 8 threads, 1 I/O thread ~,0F req/s, 4 I/O threads ~,0F req/s~%"
-                             one four)
-                     (ok (plusp one))
-                     (ok (> four (* 1.1 one))
-                         (format nil "4 I/O threads ~,0F vs 1 ~,0F req/s" four one)))
+                     ;; Pairs back to back, judged by the median ratio: a
+                     ;; load spike on a shared machine spoils a pair, not
+                     ;; the verdict.
+                     (dotimes (i 7)
+                       (let ((a (rate c1)) (b (rate c4)))
+                         (setf one (max one a) four (max four b))
+                         (when (plusp a) (push (/ b a) ratios))))
+                     (setf ratios (sort ratios #'<))
+                     (let ((median (if ratios (nth (floor (length ratios) 2) ratios) 0)))
+                       (format t "~&    group bench: 8 threads, 1 I/O thread ~,0F req/s, 4 I/O threads ~,0F req/s (best); median pair ratio ~,2F~%"
+                               one four median)
+                       (ok (plusp one))
+                       (ok (> median 1.1)
+                           (format nil "median 4-vs-1 ratio ~,2F over ~D pairs"
+                                   median (length ratios)))))
                 (close-async-client c1)
                 (close-async-client c4))))))))))
 
