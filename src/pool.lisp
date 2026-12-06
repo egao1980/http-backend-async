@@ -163,3 +163,55 @@ server sent no Keep-Alive timeout is not reused, or NIL (*POOL-IDLE-LIMIT*)."))
    is no longer reused: one second early (half the time for short timeouts),
    so the request does not race the server's close."
   (max (/ timeout 2) (- timeout 1)))
+
+;;; Connections are pinned to the event loop that dialed them (#105): libuv
+;;; and libev handles are loop-affine, and two loops on two threads must never
+;;; drive one socket. The pool key a request uses carries its loop's id, so a
+;;; request only ever acquires a connection of its own loop.
+
+(defvar *loop-ids*
+  (make-hash-table :test #'eq
+                   #+(or sbcl ecl) :weakness #+(or sbcl ecl) :key
+                   #+ccl :weak #+ccl :key)
+  "EVENT-LOOP → small integer id, for LOOP-POOL-KEY. Weak on the key where
+   the implementation allows it.")
+
+(defvar *loop-ids-lock* (bt:make-lock "http-backend-async loop ids"))
+(defvar *next-loop-id* 0)
+
+(defun loop-id (event-loop)
+  "A small integer naming EVENT-LOOP, stable while it lives."
+  (bt:with-lock-held (*loop-ids-lock*)
+    (or (gethash event-loop *loop-ids*)
+        (setf (gethash event-loop *loop-ids*) (incf *next-loop-id*)))))
+
+(defun loop-pool-key (key event-loop)
+  "Pool KEY (POOL-KEY) scoped to EVENT-LOOP: \"KEY|loopN\". NIL loop → KEY."
+  (if event-loop
+      (format nil "~A|loop~D" key (loop-id event-loop))
+      key))
+
+(defun %pool-drop-loop (pool event-loop)
+  "Discard every connection idle in POOL that belongs to EVENT-LOOP (its key
+   carries the loop's id): the loop is closing. Only an LRU-CONNECTION-POOL
+   can be walked; any other pool keeps such entries until it evicts them."
+  (when (typep pool 'lru-connection-pool)
+    (let* ((mark (format nil "|loop~D" (loop-id event-loop)))
+           (dropped
+             (bt:with-lock-held ((lru-pool-lock pool))
+               (let ((victims '()))
+                 (maphash (lambda (key entries)
+                            (when (and (stringp key) (search mark key)
+                                       ;; "|loop1" must not match "|loop12"
+                                       (let ((end (+ (search mark key) (length mark))))
+                                         (or (= end (length key))
+                                             (char= #\| (char key end)))))
+                              (dolist (e entries) (push e victims))))
+                          (lru-pool-table pool))
+                 (dolist (e victims) (%lru-unlink pool e))
+                 victims))))
+      (dolist (e dropped)
+        (when (lru-entry-on-evict e)
+          (ignore-errors (funcall (lru-entry-on-evict e) (lru-entry-connection e))))
+        (ignore-errors (pool-discard pool (lru-entry-connection e))))
+      (length dropped))))

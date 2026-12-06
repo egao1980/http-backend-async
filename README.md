@@ -56,12 +56,12 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
   `(:connect 30 :read 300)` has no total cap. Errors are `http-timeout-error`
   ("connect timed out …", "read timed out: no data for N s …").
 - Blocking `send` with `:want-stream t` returns when the headers arrive; the
-  body is the live stream (SSE events reach the reader as they arrive). A
-  pump thread runs the request's own loop until the body ends; read it to EOF
-  or `close` it (closing early ends the request). Timeouts while the body
-  streams signal from the read, and are not retried. On a loop the caller
-  bound (`event-protocol:*event-loop*`), a streamed request runs on a private
-  loop of the same event backend.
+  body is the live stream (SSE events reach the reader as they arrive). The
+  client's I/O loop feeds it (see [Threads and loops](#threads-and-loops));
+  read it to EOF or `close` it (closing early ends the request). Timeouts
+  while the body streams signal from the read, and are not retried. On a
+  loop the caller bound (`event-protocol:*event-loop*`), a streamed request
+  runs on a private loop of the same event backend, run by a pump thread.
 - HTTP/1.1 keep-alive pool (`make-lru-connection-pool`): an idle connection
   is reused until just before the server's `Keep-Alive: timeout=N`. Without
   that header it is reused for `*pool-idle-limit*` seconds (30; per pool
@@ -90,6 +90,75 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
   (handler-bind ((http-backend-async:tls-ragged-eof-error #'continue))
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
+
+## Threads and loops
+
+Since 0.3.0 (#105) a blocking `send` (`http:request`, `http:get`, …) with no
+loop bound by the caller runs on a shared I/O thread, as Java's
+`HttpClient` does:
+
+- An `async-io-group` owns one I/O thread running one long-lived
+  `event-protocol` loop. The calling thread submits the request with
+  `wake-call` and waits; any number of threads share the loop. The
+  group holds a vector of loops so a Netty-style group of several can come
+  later; it has one today.
+- Which group: a client made with `:io-loop :own` owns one, made lazily
+  (the thread starts with its first request) and stopped by
+  `close-async-client`. Every other client (the default `:shared`, and the
+  client `http:request` makes per call) uses the process-wide group of the
+  event backend class `*event-backend-maker*` returns. `shutdown-io-groups`
+  stops them all; it runs at process exit (SBCL, CCL).
+- Connections are pinned to the loop that dialed them: the pool key carries
+  the loop (`loop-pool-key`), so a connection is never driven by two loops.
+  Keep-alive connections and HTTP/2 streams are reused across calls and
+  threads on the same loop. A closed group closes its pooled connections.
+- In-flight limit per group: `*max-in-flight*` (64) requests at once,
+  `*max-in-flight-per-host*` (16) to one origin. More wait for a slot; they
+  never fail for it. Per client: `:max-in-flight` / `:max-in-flight-per-host`
+  (implies `:io-loop :own`). A streamed body holds its slot until it ends.
+- A `:want-stream` body is fed by the I/O loop and read on the caller's
+  thread: no pump thread per request.
+- Errors keep their types. The condition is made on the I/O thread and
+  signalled again on the caller's, so `handler-bind` around `send` sees it
+  as before; restarts the caller sees (`tls-ragged-eof-error`'s `continue`)
+  are established on the caller's thread. Specials a request reads when it
+  starts (`*default-connection-pool*`, `*strict-tls-eof*`, `*pool-idle-limit*`,
+  the h2 limits, …) are the caller's values; one read later from an I/O
+  callback is the I/O thread's global value.
+- A caller unwound while it waits (an interrupt, a `throw`) cancels its
+  request on the loop. Closing the client fails requests in flight and
+  waiting with `http-client-closed-error` (not retried). If the I/O thread
+  dies, its requests fail with `io-loop-error` at once and the next request
+  starts a new thread.
+- A caller that bound `event-protocol:*event-backend*` and `*event-loop*`
+  keeps the old behaviour: `send` runs that loop on its own thread, and
+  `send-async` uses the bound loop. A blocking `send` from a callback on the
+  I/O thread is refused (`http-error`): use `send-async` there.
+- An event backend without `wake-call` gets a loop per call, as before.
+  Needs `event-protocol` ≥ 0.4.0 and `event-backend-libuv` ≥ 0.2.6.
+
+```lisp
+;; global: threads do not inherit dynamic bindings
+(setf http-backend-async:*event-backend-maker* #'event-backend-libuv:make-libuv-backend)
+
+;; one client, many threads, one loop
+(let ((client (http:make-http-client hb :io-loop :own :max-in-flight-per-host 8)))
+  (unwind-protect
+       (mapc #'bt:join-thread
+             (loop repeat 8
+                   collect (bt:make-thread
+                            (lambda ()
+                              (dotimes (i 25)
+                                (http:get "http://127.0.0.1:8080/ok"
+                                          :backend hb :client client))))))
+    (http-backend-async:close-async-client client)))
+```
+
+Loopback numbers (macOS arm64, libuv, `tests/shared-loop-bench.lisp`, a
+fresh client per request): before, 200 / 800 loops made for 1 / 8 threads;
+after, 1 loop. Requests/s 1 thread 10–12k → 13–17k (warm); 8 threads 33–43k →
+16–29k: one I/O thread now serialises what 8 private loops ran in parallel
+(a loop group is the follow-up).
 
 ## Use
 

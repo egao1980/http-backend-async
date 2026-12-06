@@ -23,20 +23,51 @@
   '(:http/1.1 :http/2))
 
 (defmethod make-http-client ((backend async-backend) &rest keys
-                             &key (strict-tls-eof nil strict-p) defaults
+                             &key (strict-tls-eof nil strict-p)
+                               (io-loop :shared)
+                               (max-in-flight nil max-p)
+                               (max-in-flight-per-host nil max-host-p)
+                               defaults
                              &allow-other-keys)
-  "As the protocol method, plus :STRICT-TLS-EOF (#94). T: a close-delimited
-   HTTPS body (no Content-Length, not chunked) that ends with a TCP close and
-   no TLS close_notify fails with TLS-RAGGED-EOF-ERROR. NIL: it is accepted
-   as complete, as Python requests / urllib3 do. Omitted: *STRICT-TLS-EOF*,
+  "As the protocol method, plus:
+
+   :STRICT-TLS-EOF (#94). T: a close-delimited HTTPS body (no
+   Content-Length, not chunked) that ends with a TCP close and no TLS
+   close_notify fails with TLS-RAGGED-EOF-ERROR. NIL: it is accepted as
+   complete, as Python requests / urllib3 do. Omitted: *STRICT-TLS-EOF*,
    read when a request starts. Kept in HTTP-CLIENT-DEFAULTS, so
-   :DEFAULTS (:STRICT-TLS-EOF T) says the same."
-  (if strict-p
-      (apply #'call-next-method backend
-             :defaults (list* :strict-tls-eof (and strict-tls-eof t)
-                              (alexandria:remove-from-plist defaults :strict-tls-eof))
-             (alexandria:remove-from-plist keys :strict-tls-eof :defaults))
-      (call-next-method)))
+   :DEFAULTS (:STRICT-TLS-EOF T) says the same.
+
+   :IO-LOOP (#105). :SHARED (default): blocking requests run on the
+   process-wide I/O thread of the event backend. :OWN: the client gets an
+   ASYNC-IO-GROUP of its own (its thread starts with the first request);
+   CLOSE-ASYNC-CLIENT ends it. :MAX-IN-FLIGHT / :MAX-IN-FLIGHT-PER-HOST
+   (integers, NIL: no limit) bound the requests that group runs at once,
+   and imply :OWN; omitted, *MAX-IN-FLIGHT* / *MAX-IN-FLIGHT-PER-HOST*."
+  (check-type io-loop (member :shared :own))
+  (let ((extra '()))
+    (when strict-p
+      (setf extra (list* :strict-tls-eof (and strict-tls-eof t) extra)))
+    (when (or (eq io-loop :own) max-p max-host-p)
+      (setf extra
+            (list* :io-group
+                   (make-async-io-group
+                    :max-in-flight (if max-p max-in-flight *max-in-flight*)
+                    :max-in-flight-per-host (if max-host-p
+                                                max-in-flight-per-host
+                                                *max-in-flight-per-host*))
+                   extra)))
+    (if extra
+        (apply #'call-next-method backend
+               :defaults (append extra
+                                 (alexandria:remove-from-plist
+                                  defaults :strict-tls-eof :io-group))
+               (alexandria:remove-from-plist
+                keys :strict-tls-eof :defaults :io-loop
+                :max-in-flight :max-in-flight-per-host))
+        (apply #'call-next-method backend
+               (alexandria:remove-from-plist
+                keys :io-loop :max-in-flight :max-in-flight-per-host)))))
 
 (defun client-strict-tls-eof-p (client)
   "CLIENT's :STRICT-TLS-EOF, else *STRICT-TLS-EOF*."
@@ -493,7 +524,7 @@ reader never waits on a request that no longer runs.")
                   headers-delivered-p nil
                   read-paused-p nil
                   route (hop-route proxy-url uri)
-                  pool-key* (route-pool-key route)
+                  pool-key* (loop-pool-key (route-pool-key route) event-loop)
                   previous-pool-key nil
                   ;; HTTPS via HTTP proxy → CONNECT then TLS
                   connect-step nil
@@ -1109,7 +1140,7 @@ reader never waits on a request that no longer runs.")
                                 ;; only on an absolute-form hop to the proxy, never
                                 ;; inside a tunnel to the origin.
                                 (setf route (hop-route (resolve-proxy proxy-cfg uri) uri)
-                                      pool-key* (route-pool-key route)
+                                      pool-key* (loop-pool-key (route-pool-key route) event-loop)
                                       headers (add-proxy-authorization h route)
                                       req-octets (build-request-octets
                                                   method uri headers body-octets

@@ -186,7 +186,9 @@
                (*h2-max-streams-per-connection* 4)
                (client (make-http-client backend :http-version :http/2 :verify t))
                (pool (http-protocol::effective-connection-pool client))
-               (key (h2-pool-key (pool-key "https" "www.cloudflare.com" 443)))
+               ;; pinned to the test's loop (#105)
+               (key (h2-pool-key (loop-pool-key
+                                  (pool-key "https" "www.cloudflare.com" 443) el)))
                (before *h2-mux-count*)
                ;; http2 < 2.1.2 cannot report the peer's limit: one stream each.
                (cap (if (find-symbol "GET-PEER-MAX-CONCURRENT-STREAMS" :http2/core) 4 1)))

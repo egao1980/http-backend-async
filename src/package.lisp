@@ -89,4 +89,22 @@
            #:h2-open-request
            #:h2-write-data
            #:make-extended-connect-ws-headers
-           #:tls-selected-alpn))
+           #:tls-selected-alpn
+           ;; shared I/O loop (#105)
+           #:async-io-group
+           #:make-async-io-group
+           #:client-io-group
+           #:close-async-client
+           #:close-io-group
+           #:shutdown-io-groups
+           #:io-group-in-flight
+           #:io-group-peak-in-flight
+           #:io-group-loops-created
+           #:io-group-max-in-flight
+           #:io-group-max-in-flight-per-host
+           #:*max-in-flight*
+           #:*max-in-flight-per-host*
+           #:http-client-closed-error
+           #:io-loop-error
+           #:io-loop-error-cause
+           #:loop-pool-key))

@@ -234,11 +234,15 @@
     t))
 
 (defun %async-ws-schedule (conn thunk)
-  "Run THUNK on the connection's event loop thread."
+  "Run THUNK on the connection's event loop thread. WAKE-CALL is the
+   thread-safe hop (a DEFER from another thread races the loop); a backend
+   without it gets DEFER + WAKE."
   (let ((eb (async-ws-event-backend conn))
         (el (async-ws-event-loop conn)))
-    (defer eb el thunk)
-    (ignore-errors (wake eb el))))
+    (handler-case (event-protocol:wake-call eb el thunk)
+      (event-protocol:unsupported-operation ()
+        (defer eb el thunk)
+        (ignore-errors (wake eb el))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; connect-async — primary path
@@ -683,9 +687,48 @@
 ;;; Blocking CONNECT — await open; loop-pump thread keeps I/O alive
 ;;; ---------------------------------------------------------------------------
 
+(defun %connect-on-group (group backend client url transport)
+  "Blocking CONNECT on GROUP's I/O loop (#105): the connection lives on it,
+   no thread of its own."
+  (let* ((worker (%group-pick-worker group nil))
+         (lock (bt:make-lock "async-ws-connect"))
+         (cv (bt:make-condition-variable :name "async-ws-connect"))
+         (result nil) (err nil) (done nil))
+    (multiple-value-bind (syms vals) (%capture-specials)
+      (flet ((deliver (c e)
+               (bt:with-lock-held (lock)
+                 (unless done
+                   (setf result c err e done t)
+                   (bt:condition-notify cv)))))
+        (%worker-submit
+         worker
+         (lambda ()
+           (progv syms vals
+             (handler-case
+                 (connect-async backend client url
+                                :transport transport
+                                :callback (lambda (c) (deliver c nil))
+                                :error-callback (lambda (e) (deliver nil e)))
+               (error (e) (deliver nil e))))))
+        (bt:with-lock-held (lock)
+          (loop until done
+                do (bt:condition-wait cv lock :timeout 1)
+                   (unless (or done (%worker-alive-p worker))
+                     (setf err (make-condition 'io-loop-error) done t))))
+        (when err (error err))
+        result))))
+
 (defmethod connect ((backend async-backend) client url &key transport)
-  "Await CONNECT-ASYNC. Spawns event-protocol:run on a BT thread (loop pump,
-   not a WS reader) so the connection stays live after return."
+  "Await CONNECT-ASYNC. Without a loop bound by the caller the connection
+   runs on CLIENT-IO-GROUP's I/O loop. With an event backend that has no
+   WAKE-CALL, a loop of its own is run by a BT thread (loop pump, not a WS
+   reader) so the connection stays live after return."
+  (let ((group (and (not (and event-protocol:*event-backend*
+                              event-protocol:*event-loop*))
+                    (%usable-io-group client nil))))
+    (when group
+      (return-from connect
+        (%connect-on-group group backend client url transport))))
   (let ((had-context (and event-protocol:*event-backend*
                           event-protocol:*event-loop*)))
     (multiple-value-bind (event-backend event-loop) (%ensure-event-context)

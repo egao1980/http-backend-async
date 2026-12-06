@@ -1,10 +1,10 @@
 (defsystem "http-backend-async"
-  :version "0.2.38"
+  :version "0.3.0"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "egao1980"
   :license "MIT"
   :depends-on ((:version "http-protocol" "0.5.0")
-               (:version "event-protocol" "0.2.2")
+               (:version "event-protocol" "0.4.0")
                "ws-protocol"
                (:version "http-encoding-chipz" "0.1.2")
                "quri"
@@ -44,6 +44,7 @@
                (:file "tls")
                (:file "h2-mux")
                (:file "backend")
+               (:file "io-group")
                (:file "websocket")
                (:file "sync"))
   :in-order-to ((test-op (test-op "http-backend-async/tests"))))
@@ -81,6 +82,8 @@
                (:file "error-response-test")
                (:file "http2-test")
                (:file "h2-mux-test")
+               (:file "shared-loop-bench")
+               (:file "shared-loop-test")
                (:file "websocket-test")
                (:file "live-test"))
   :perform (test-op (o c)

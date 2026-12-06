@@ -40,3 +40,24 @@ streamed (:want-stream) body, which the caller already holds."))
     (continue ()
       :report "Accept the body read so far as complete."
       t)))
+
+;;; Shared I/O loop (#105).
+
+(define-condition http-client-closed-error (http-connection-error)
+  ()
+  (:default-initargs :message "HTTP client closed")
+  (:documentation
+   "A request on an ASYNC-IO-GROUP that was closed (CLOSE-ASYNC-CLIENT,
+    SHUTDOWN-IO-GROUPS or process exit): one still in flight, one waiting for
+    an in-flight slot, or one sent after the close. SEND does not retry it."))
+
+(define-condition io-loop-error (http-connection-error)
+  ((cause :initarg :cause :initform nil :reader io-loop-error-cause
+          :documentation "The condition that ended the I/O thread, or NIL."))
+  (:default-initargs :message "the client's I/O thread ended")
+  (:report (lambda (c s)
+             (format s "~A~@[: ~A~]" (http-error-message c)
+                     (io-loop-error-cause c))))
+  (:documentation
+   "The I/O thread of an ASYNC-IO-GROUP ended while this request ran on it.
+    The next request starts a new thread."))
