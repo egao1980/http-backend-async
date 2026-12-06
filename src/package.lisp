@@ -100,6 +100,9 @@
            #:io-group-in-flight
            #:io-group-peak-in-flight
            #:io-group-loops-created
+           #:io-group-io-threads
+           #:default-io-threads
+           #:*io-threads*
            #:io-group-max-in-flight
            #:io-group-max-in-flight-per-host
            #:*max-in-flight*

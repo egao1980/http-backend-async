@@ -8,6 +8,17 @@
 (defvar *event-backend-maker* nil
   "Thunk → EVENT-BACKEND. Tests/CI bind this to libuv or libev maker.")
 
+;; In-flight limits of an ASYNC-IO-GROUP (io-group.lisp); here so
+;; MAKE-HTTP-CLIENT compiles against them.
+(defvar *max-in-flight* 64
+  "Requests one ASYNC-IO-GROUP runs at once (the shared groups, and a client's
+   own group without :MAX-IN-FLIGHT). More wait for a slot; they never fail
+   for it. NIL: no limit.")
+
+(defvar *max-in-flight-per-host* 16
+  "Requests one ASYNC-IO-GROUP runs at once to one origin (scheme, host,
+   port of the request URL). NIL: no limit.")
+
 (defclass async-backend (http-backend ws-backend)
   ()
   (:default-initargs :name "async"))
@@ -25,6 +36,7 @@
 (defmethod make-http-client ((backend async-backend) &rest keys
                              &key (strict-tls-eof nil strict-p)
                                (io-loop :shared)
+                               (io-threads nil threads-p)
                                (max-in-flight nil max-p)
                                (max-in-flight-per-host nil max-host-p)
                                defaults
@@ -43,15 +55,20 @@
    ASYNC-IO-GROUP of its own (its thread starts with the first request);
    CLOSE-ASYNC-CLIENT ends it. :MAX-IN-FLIGHT / :MAX-IN-FLIGHT-PER-HOST
    (integers, NIL: no limit) bound the requests that group runs at once,
-   and imply :OWN; omitted, *MAX-IN-FLIGHT* / *MAX-IN-FLIGHT-PER-HOST*."
+   and imply :OWN; omitted, *MAX-IN-FLIGHT* / *MAX-IN-FLIGHT-PER-HOST*.
+
+   :IO-THREADS (#108). How many I/O threads (one loop each) the client's
+   own group runs; each starts with its first request. Implies :OWN.
+   Omitted: *IO-THREADS*, else DEFAULT-IO-THREADS (cores, at most 4)."
   (check-type io-loop (member :shared :own))
   (let ((extra '()))
     (when strict-p
       (setf extra (list* :strict-tls-eof (and strict-tls-eof t) extra)))
-    (when (or (eq io-loop :own) max-p max-host-p)
+    (when (or (eq io-loop :own) threads-p max-p max-host-p)
       (setf extra
             (list* :io-group
                    (make-async-io-group
+                    :io-threads io-threads
                     :max-in-flight (if max-p max-in-flight *max-in-flight*)
                     :max-in-flight-per-host (if max-host-p
                                                 max-in-flight-per-host
@@ -63,11 +80,11 @@
                                  (alexandria:remove-from-plist
                                   defaults :strict-tls-eof :io-group))
                (alexandria:remove-from-plist
-                keys :strict-tls-eof :defaults :io-loop
+                keys :strict-tls-eof :defaults :io-loop :io-threads
                 :max-in-flight :max-in-flight-per-host))
         (apply #'call-next-method backend
                (alexandria:remove-from-plist
-                keys :io-loop :max-in-flight :max-in-flight-per-host)))))
+                keys :io-loop :io-threads :max-in-flight :max-in-flight-per-host)))))
 
 (defun client-strict-tls-eof-p (client)
   "CLIENT's :STRICT-TLS-EOF, else *STRICT-TLS-EOF*."

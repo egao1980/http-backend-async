@@ -8,9 +8,12 @@
 ;;; variable. Connections stay pinned to that loop (LOOP-POOL-KEY), so
 ;;; keep-alive and HTTP/2 streams are reused across calls and threads.
 ;;;
-;;; A group holds a vector of workers (one thread + one loop each). It has
-;;; one worker today; a Netty-style group of several only needs
-;;; %GROUP-PICK-WORKER to spread requests.
+;;; A group holds a vector of workers (one thread + one loop each), a loop
+;;; group as Netty's EventLoopGroup (#108). A request runs on the worker with
+;;; the fewest requests in flight, the lowest index on a tie: one caller stays
+;;; on worker 0 (one thread, its keep-alive connections reused), concurrent
+;;; callers spread. A worker's thread starts with its first request. The
+;;; in-flight limits are the group's, over all its workers.
 ;;;
 ;;; Which group: a client made with :IO-LOOP :OWN (or an in-flight limit)
 ;;; owns one, closed by CLOSE-ASYNC-CLIENT. Any other client uses the
@@ -18,14 +21,28 @@
 ;;; HTTP:REQUEST makes a client per call, so a group per client there would
 ;;; be a thread per call.
 
-(defvar *max-in-flight* 64
-  "Requests one ASYNC-IO-GROUP runs at once (the shared groups, and a client's
-   own group without :MAX-IN-FLIGHT). More wait for a slot; they never fail
-   for it. NIL: no limit.")
+(defvar *io-threads* nil
+  "I/O threads (workers) of a new ASYNC-IO-GROUP: the shared groups, and a
+   client's own without :IO-THREADS. NIL: DEFAULT-IO-THREADS.")
 
-(defvar *max-in-flight-per-host* 16
-  "Requests one ASYNC-IO-GROUP runs at once to one origin (scheme, host,
-   port of the request URL). NIL: no limit.")
+(defun %cpu-count ()
+  "Online processors, or NIL when unknown."
+  (ignore-errors
+   (let ((n #+darwin (cffi:foreign-funcall "sysconf" :int 58 :long)  ; _SC_NPROCESSORS_ONLN
+            #+linux (cffi:foreign-funcall "sysconf" :int 84 :long)
+            #+(or windows win32) (parse-integer (uiop:getenv "NUMBER_OF_PROCESSORS"))
+            #-(or darwin linux windows win32) nil))
+     (and (integerp n) (plusp n) n))))
+
+(defun default-io-threads ()
+  "I/O threads per group when *IO-THREADS* is NIL: the processor count, at
+   most 4 (more did not add requests/s on loopback, #108)."
+  (min 4 (or (%cpu-count) 2)))
+
+(defun %io-threads-wanted (n)
+  (let ((n (or n *io-threads* (default-io-threads))))
+    (check-type n (integer 1))
+    n))
 
 (defvar *io-group-start-timeout* 10
   "Seconds to wait for a new I/O thread to make its loop.")
@@ -99,10 +116,12 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   event-loop
   (calls '())                           ; IO-CALLs that still hold the loop
   (pools '())                           ; pools its requests used
+  (load 0)                              ; requests placed on it, not yet released
+  (served 0)                            ; requests placed on it, ever
   start-error)
 
 (defmethod initialize-instance :after ((group async-io-group) &key (size 1))
-  (check-type size (integer 1 1))
+  (check-type size (integer 1))
   (setf (slot-value group 'workers)
         (coerce (loop for i below size collect (%make-io-worker group i))
                 'simple-vector)))
@@ -113,10 +132,20 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
             (io-group-name group) (io-group-in-flight group)
             (io-group-closed-p group))))
 
-(defun %group-pick-worker (group request)
-  "The worker REQUEST runs on. One worker today."
-  (declare (ignore request))
-  (svref (io-group-workers group) 0))
+(defun io-group-io-threads (group)
+  "How many I/O threads (workers) GROUP has; each starts with its first
+   request."
+  (length (io-group-workers group)))
+
+(defun %group-pick-worker (group)
+  "The worker with the fewest requests in flight, the lowest index on a tie.
+   Call with the group lock held."
+  (let ((best nil))
+    (loop for w across (io-group-workers group)
+          when (or (null best) (< (io-worker-load w) (io-worker-load best)))
+            do (setf best w))
+    best))
+
 
 (defun %worker-alive-p (worker)
   (let ((th (io-worker-thread worker)))
@@ -309,6 +338,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   worker
   host
   (slot-p nil)                          ; holds an in-flight slot
+  (counted-p nil)                       ; counted in its worker's load
   (done nil)
   result
   err
@@ -316,6 +346,26 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   timer
   feed                                  ; live body still streaming
   (abandoned nil))
+
+(defun %group-take-worker (group &optional call)
+  "A running worker of GROUP for CALL (an IO-CALL, counted on the worker
+   until %CALL-RELEASE; NIL: a WebSocket connect, not counted). Starts its
+   thread if needed. Signals HTTP-CLIENT-CLOSED-ERROR once GROUP is closed,
+   IO-LOOP-ERROR when the thread cannot start."
+  (let ((worker (bt2:with-lock-held ((io-group-lock group))
+                  (when (io-group-closed-p group)
+                    (error 'http-client-closed-error))
+                  (let ((w (%group-pick-worker group)))
+                    (incf (io-worker-served w))
+                    (when call
+                      (incf (io-worker-load w))
+                      (setf (io-call-worker call) w
+                            (io-call-counted-p call) t))
+                    w))))
+    (unless (%worker-ensure-running worker)
+      (error 'io-loop-error
+             :message "the event backend cannot run a shared I/O loop"))
+    worker))
 
 (defun %call-finish (call &key result err)
   "Deliver RESULT or ERR to the waiting caller, once."
@@ -335,7 +385,10 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
         (had nil))
     (bt2:with-lock-held ((io-group-lock group))
       (setf had (shiftf (io-call-slot-p call) nil))
-      (setf (io-worker-calls worker) (delete call (io-worker-calls worker))))
+      (when worker
+        (when (shiftf (io-call-counted-p call) nil)
+          (decf (io-worker-load worker)))
+        (setf (io-worker-calls worker) (delete call (io-worker-calls worker)))))
     (when had
       (%release-slot group (io-call-host call)))))
 
@@ -370,13 +423,13 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   "One attempt of a blocking SEND on GROUP. → HTTP-RESPONSE, or signals the
    request's condition, as %AWAIT-SEND-ASYNC does. :WANT-STREAM T returns at
    the headers; the I/O loop feeds the body, the caller reads it."
-  (let* ((worker (%group-pick-worker group request))
-         (host (%request-host-key request))
+  (let* ((host (%request-host-key request))
          (want-stream-p (http-request-want-stream request))
          ;; Resolved here: a pool made lazily lands in the caller's binding of
          ;; *DEFAULT-CONNECTION-POOL*, not in the I/O thread's.
          (pool (effective-connection-pool client))
-         (call (%make-io-call :group group :worker worker :host host))
+         (call (%make-io-call :group group :host host))
+         (worker nil)
          (returned nil))
     ;; Optional systems load here, on the caller's thread: an ASDF load on
     ;; the I/O thread would stall every request on the loop (#107).
@@ -384,6 +437,12 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
     (multiple-value-bind (syms vals) (%capture-specials)
       (%acquire-slot group host)
       (setf (io-call-slot-p call) t)
+      ;; The worker is picked once the slot is held: its load is then what
+      ;; runs on it, not what waits for the limit.
+      (setf worker (handler-bind ((error (lambda (e)
+                                           (declare (ignore e))
+                                           (%call-release call))))
+                     (%group-take-worker group call)))
       (labels ((on-body-finished ()
                  ;; Any thread: the body ended (EOF, error, CLOSE by the reader).
                  (setf (io-call-feed call) nil)
@@ -492,20 +551,24 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                       (make-instance 'async-io-group
                                      :name (string-downcase (class-name class))
                                      :shared-p t
+                                     :size (%io-threads-wanted nil)
                                      :maker maker)))))))))
 
 (defun make-async-io-group (&key (name "client") (maker *event-backend-maker*)
+                              (io-threads nil)
                               (max-in-flight *max-in-flight*)
                               (max-in-flight-per-host *max-in-flight-per-host*))
-  "A new ASYNC-IO-GROUP. Its I/O thread starts with the first request sent
-   through it. MAKER (→ EVENT-BACKEND) is read now. CLOSE-IO-GROUP ends it."
+  "A new ASYNC-IO-GROUP of IO-THREADS workers (NIL: *IO-THREADS*, else
+   DEFAULT-IO-THREADS). A worker's I/O thread starts with the first request
+   it gets. MAKER (→ EVENT-BACKEND) is read now. CLOSE-IO-GROUP ends it."
+  (setf io-threads (%io-threads-wanted io-threads))
   (check-type max-in-flight (or null (integer 1)))
   (check-type max-in-flight-per-host (or null (integer 1)))
   (unless maker
     (error 'http-error
            :message "No event backend: bind *event-backend-maker* before making an I/O group"))
   (let ((g (make-instance 'async-io-group
-                          :name name :maker maker
+                          :name name :maker maker :size io-threads
                           :max-in-flight max-in-flight
                           :max-in-flight-per-host max-in-flight-per-host)))
     (bt2:with-lock-held (*io-groups-lock*)
@@ -513,12 +576,14 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
     g))
 
 (defun %usable-io-group (client request)
-  "CLIENT's group when a blocking REQUEST can run on it (its I/O thread runs
-   or starts now), else NIL: no *EVENT-BACKEND-MAKER*, or an event backend
-   that cannot run a shared loop. The caller then runs a loop of its own."
+  "CLIENT's group when a blocking REQUEST can run on it (its first I/O thread
+   runs or starts now), else NIL: no *EVENT-BACKEND-MAKER*, or an event
+   backend that cannot run a shared loop. The caller then runs a loop of its
+   own."
+  (declare (ignore request))
   (let ((group (client-io-group client)))
     (and group
-         (%worker-ensure-running (%group-pick-worker group request))
+         (%worker-ensure-running (svref (io-group-workers group) 0))
          group)))
 
 (defun client-io-group (client)

@@ -97,11 +97,17 @@ Since 0.3.0 (#105) a blocking `send` (`http:request`, `http:get`, …) with no
 loop bound by the caller runs on a shared I/O thread, as Java's
 `HttpClient` does:
 
-- An `async-io-group` owns one I/O thread running one long-lived
-  `event-protocol` loop. The calling thread submits the request with
-  `wake-call` and waits; any number of threads share the loop. The
-  group holds a vector of loops so a Netty-style group of several can come
-  later; it has one today.
+- An `async-io-group` runs one or more I/O threads, each driving one
+  long-lived `event-protocol` loop (a loop group, as Netty's
+  `EventLoopGroup`; 0.4.0, #108). The calling thread submits the request
+  with `wake-call` and waits; any number of threads share the loops.
+- Size: `:io-threads n` on `make-http-client` (implies `:io-loop :own`),
+  or `*io-threads*` for new groups, the shared ones included. Default
+  `default-io-threads`: the processor count, at most 4. A worker's thread
+  starts with its first request.
+- Pick: the worker with the fewest requests in flight, the lowest index on
+  a tie. One caller stays on worker 0 (one thread, its keep-alive
+  connection reused); concurrent callers spread over the workers.
 - Which group: a client made with `:io-loop :own` owns one, made lazily
   (the thread starts with its first request) and stopped by
   `close-async-client`. Every other client (the default `:shared`, and the
@@ -113,7 +119,7 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   Keep-alive connections and HTTP/2 streams are reused across calls and
   threads on the same loop. A closed group closes its pooled connections.
 - In-flight limit per group: `*max-in-flight*` (64) requests at once,
-  `*max-in-flight-per-host*` (16) to one origin. More wait for a slot; they
+  `*max-in-flight-per-host*` (16) to one origin, over all its I/O threads. More wait for a slot; they
   never fail for it. Per client: `:max-in-flight` / `:max-in-flight-per-host`
   (implies `:io-loop :own`). A streamed body holds its slot until it ends.
 - A `:want-stream` body is fed by the I/O loop and read on the caller's
@@ -157,8 +163,10 @@ loop bound by the caller runs on a shared I/O thread, as Java's
 Loopback numbers (macOS arm64, libuv, `tests/shared-loop-bench.lisp`, a
 fresh client per request): before, 200 / 800 loops made for 1 / 8 threads;
 after, 1 loop. Requests/s 1 thread 10–12k → 13–17k (warm); 8 threads 33–43k →
-16–29k: one I/O thread now serialises what 8 private loops ran in parallel
-(a loop group is the follow-up).
+16–29k: one I/O thread serialised what 8 private loops ran in parallel.
+0.4.0 (#108, `tests/loop-group-test.lisp`), 8 threads by I/O threads:
+1 → 27k, 2 → 42k, 4 → 39k, 8 → 42k req/s (best of 3). More than 2–4
+threads add nothing on loopback, so the default stops at 4.
 
 ## Use
 
