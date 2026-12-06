@@ -88,6 +88,9 @@
                                                         :element-type '(unsigned-byte 8))
                                (error () nil))))
                  (unless client (return))
+                 (when (mt-stopped origin)
+                   (ignore-errors (usocket:socket-close client))
+                   (return))
                  (%mt-count origin :accepts 1)
                  (bt:with-lock-held ((mt-lock origin))
                    (push client (mt-conns origin)))
@@ -103,12 +106,28 @@
            :name "mt-origin accept"))
     origin))
 
+(defun %join (thread seconds)
+  "BT:JOIN-THREAD with a deadline, so a hang fails the test instead of
+   blocking the run: → (values result T), or (values :timeout NIL)."
+  (let ((end (+ (get-internal-real-time) (* seconds internal-time-units-per-second))))
+    (loop while (and (bt:thread-alive-p thread) (< (get-internal-real-time) end))
+          do (sleep 0.02))
+    (if (bt:thread-alive-p thread)
+        (values :timeout nil)
+        (values (bt:join-thread thread) t))))
+
 (defun %mt-stop (origin)
   (setf (mt-stopped origin) t)
+  ;; Linux: closing a listening socket does not wake a thread blocked in
+  ;; accept(). Connect once, so it returns and sees STOPPED.
+  (ignore-errors
+   (usocket:socket-close
+    (usocket:socket-connect "127.0.0.1" (mt-port origin)
+                            :element-type '(unsigned-byte 8) :timeout 2)))
+  (%join (mt-thread origin) 5)
   (ignore-errors (usocket:socket-close (mt-socket origin)))
   (dolist (c (bt:with-lock-held ((mt-lock origin)) (mt-conns origin)))
-    (ignore-errors (usocket:socket-close c)))
-  (ignore-errors (bt:join-thread (mt-thread origin))))
+    (ignore-errors (usocket:socket-close c))))
 
 (defmacro with-mt-origin ((var) &body body)
   `(let ((,var (%mt-start)))
@@ -158,7 +177,10 @@
                                             (setf (aref results i)
                                                   (handler-case (funcall fn i)
                                                     (error (e) e)))))))))
-    (mapc #'bt:join-thread threads)
+    (dolist (th threads)
+      (multiple-value-bind (r joined) (%join th 60)
+        (declare (ignore r))
+        (unless joined (error "a caller thread hung for 60 s"))))
     (coerce results 'list)))
 
 (defun %ok-text-p (res)
