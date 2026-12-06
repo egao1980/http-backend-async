@@ -83,6 +83,25 @@
                (ok (zerop (io-group-in-flight group))))
           (close-async-client client)))))))
 
+(defun %spin (n)
+  (let ((x 0))
+    (declare (fixnum x))
+    (dotimes (i n x)
+      (setf x (logand #xFFFFFF (+ x (* i 7)))))))
+
+(defun %cpu-speedup (&optional (threads 4) (n 20000000))
+  "How much faster THREADS threads spin than one, now: THREADS on an idle
+   machine with that many cores, less when other jobs share it."
+  (flet ((timed (k)
+           (let ((start (get-internal-real-time))
+                 (ths (loop repeat k
+                            collect (bt:make-thread (lambda () (%spin n))
+                                                    :name "spin"))))
+             (dolist (th ths) (%join th 60))
+             (max 1d-6 (%elapsed-since start)))))
+    (let ((one (timed 1)) (many (timed threads)))
+      (/ (* threads one) many))))
+
 (deftest group-throughput-beats-one-io-thread
   "8 caller threads: a group of 4 I/O threads runs more requests/s than a
    group of 1 (#108). Relative, best of 5 rounds taken in turn (a load spike
@@ -90,8 +109,9 @@
   (unless-ccl
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
-      (if (< (default-io-threads) 4)
-          (skip "fewer than 4 processors")
+     (let (speedup)
+      (if (< (setf speedup (%cpu-speedup)) 3)
+          (skip (format nil "4 threads spin only ~,1Fx faster than 1: a busy machine" speedup))
           (let ((c1 (make-http-client hb :io-threads 1 :timeout 10))
                 (c4 (make-http-client hb :io-threads 4 :timeout 10))
                 (one 0) (four 0))
@@ -111,7 +131,7 @@
                      (ok (> four (* 1.1 one))
                          (format nil "4 I/O threads ~,0F vs 1 ~,0F req/s" four one)))
                 (close-async-client c1)
-                (close-async-client c4)))))))))
+                (close-async-client c4))))))))))
 
 (deftest a-busy-loop-does-not-stall-the-group
   "Worker 0 is stuck in a callback for 2 s: a request placed on it waits,

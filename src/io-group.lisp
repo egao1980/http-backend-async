@@ -101,6 +101,11 @@ does not track the pools its requests use.")
    (per-host :initform (make-hash-table :test #'equal) :reader io-group-per-host)
    (peak-in-flight :initform 0 :accessor io-group-peak-in-flight)
    (loops-created :initform 0 :accessor io-group-loops-created)
+   ;; Worker → (LOAD . SERVED): requests on it not yet released, and ever.
+   ;; Here, not in IO-WORKER: a slot added to a struct breaks the workers of
+   ;; a group made by an older load of this file (CCL in-process tests).
+   (worker-counts :initform (make-hash-table :test (function eq))
+                  :reader io-group-worker-counts)
    (closed-p :initform nil :accessor io-group-closed-p)
    (unsupported :initform nil :accessor io-group-unsupported
                 :documentation "The condition that showed this event backend
@@ -118,8 +123,6 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   event-loop
   (calls '())                           ; IO-CALLs that still hold the loop
   (pools '())                           ; pools its requests used
-  (load 0)                              ; requests placed on it, not yet released
-  (served 0)                            ; requests placed on it, ever
   start-error)
 
 (defmethod initialize-instance :after ((group async-io-group) &key (size 1))
@@ -138,6 +141,18 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   "How many I/O threads (workers) GROUP has; each starts with its first
    request."
   (length (io-group-workers group)))
+
+(defun %worker-counts (worker)
+  "WORKER's (LOAD . SERVED) cons. Call with the group lock held."
+  (let ((table (io-group-worker-counts (io-worker-group worker))))
+    (or (gethash worker table)
+        (setf (gethash worker table) (cons 0 0)))))
+
+(defun io-worker-load (worker) (car (%worker-counts worker)))
+
+(defun io-worker-served (worker)
+  "Requests ever placed on WORKER."
+  (cdr (%worker-counts worker)))
 
 (defun %group-pick-worker (group)
   "The worker with the fewest requests in flight, the lowest index on a tie.
@@ -358,9 +373,9 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                   (when (io-group-closed-p group)
                     (error 'http-client-closed-error))
                   (let ((w (%group-pick-worker group)))
-                    (incf (io-worker-served w))
+                    (incf (cdr (%worker-counts w)))
                     (when call
-                      (incf (io-worker-load w))
+                      (incf (car (%worker-counts w)))
                       (setf (io-call-worker call) w
                             (io-call-counted-p call) t))
                     w))))
@@ -389,7 +404,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
       (setf had (shiftf (io-call-slot-p call) nil))
       (when worker
         (when (shiftf (io-call-counted-p call) nil)
-          (decf (io-worker-load worker)))
+          (decf (car (%worker-counts worker))))
         (setf (io-worker-calls worker) (delete call (io-worker-calls worker)))))
     (when had
       (%release-slot group (io-call-host call)))))
