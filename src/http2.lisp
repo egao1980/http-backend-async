@@ -32,16 +32,20 @@
    The HTTP2/CLIENT package alone does not mean the client is loaded: http2's
    shared package file defines it, so http2/server (e.g. an H2 server in the
    same image) creates it with no CLIENT-STREAM class."
-  (unless *http2-loaded*
-    (setf *http2-loaded*
-          (if (or (%http2-client-loaded-p)
-                  (ignore-errors (asdf:load-system "http2/client") t))
-              t
-              ;; a failed load is not retried on every request
-              :unavailable)))
-  (when (and (eq *http2-loaded* t) (not *h2-classes-ready*))
-    (%ensure-h2-classes)
-    (setf *h2-classes-ready* t))
+  (unless (and *http2-loaded*
+               (or (not (eq *http2-loaded* t)) *h2-classes-ready*))
+    ;; One thread loads and defines the classes; the others wait (#107).
+    (with-soft-load-lock ()
+      (unless *http2-loaded*
+        (setf *http2-loaded*
+              (if (or (%http2-client-loaded-p)
+                      (soft-load-system "http2/client"))
+                  t
+                  ;; a failed load is not retried on every request
+                  :unavailable)))
+      (when (and (eq *http2-loaded* t) (not *h2-classes-ready*))
+        (%ensure-h2-classes)
+        (setf *h2-classes-ready* t))))
   (eq *http2-loaded* t))
 
 (declaim (notinline ensure-http2))
