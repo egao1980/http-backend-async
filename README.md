@@ -142,6 +142,8 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   I/O thread is refused (`http-error`): use `send-async` there.
 - An event backend without `wake-call` gets a loop per call, as before.
   Needs `event-protocol` ≥ 0.4.0 and `event-backend-libuv` ≥ 0.2.6.
+  Several I/O threads on libev need `event-backend-libev` ≥ 0.2.3 (per-loop
+  callback tables, event-backend-libev#27).
 
 ```lisp
 ;; global: threads do not inherit dynamic bindings
