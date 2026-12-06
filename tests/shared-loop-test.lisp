@@ -6,11 +6,11 @@
 ;;; ---------------------------------------------------------------------------
 
 (deftest many-threads-share-one-loop-and-its-connections
-  "8 threads x 25 blocking requests through ONE client: one loop made, the
-   connections reused (accepts well below requests)."
+  "8 threads x 25 blocking requests through ONE client of one I/O thread:
+   one loop made, the connections reused (accepts well below requests)."
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
-      (let* ((client (make-http-client hb :io-loop :own :timeout 10))
+      (let* ((client (make-http-client hb :io-threads 1 :timeout 10))
              (loops-before *loops-made*)
              (results (%run-threads
                        8 (lambda (i)
@@ -37,7 +37,8 @@
 
 (deftest fresh-clients-share-the-process-loop
   "HTTP:REQUEST makes a client per call: they all run on the shared group,
-   so at most one loop is made for 40 requests from 4 threads."
+   so at most one loop per I/O thread of that group is made for 40 requests
+   from 4 threads."
   (with-no-bound-loop (hb)
     hb                                  ; HTTP:REQUEST takes *HTTP-BACKEND*
     (with-mt-origin (origin)
@@ -49,7 +50,8 @@
                                  collect (http:request :get (%mt-url origin "/ok")
                                                        :timeout 10))))))
         (ok (every (lambda (rs) (and (listp rs) (every #'%ok-text-p rs))) results))
-        (ok (<= (- *loops-made* loops-before) 1)
+        (ok (<= (- *loops-made* loops-before)
+                (io-group-io-threads (client-io-group (make-http-client hb))))
             (format nil "loops made: ~D" (- *loops-made* loops-before)))
         (ok (< (mt-accepts origin) 40)
             (format nil "~D accepts for 40 requests" (mt-accepts origin)))))))
@@ -144,7 +146,7 @@
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
       (let* ((threads-before (length (%io-threads)))
-             (client (make-http-client hb :io-loop :own :timeout 30))
+             (client (make-http-client hb :io-threads 1 :timeout 30))
              (started (get-internal-real-time))
              (results nil))
         (let ((callers (loop repeat 3

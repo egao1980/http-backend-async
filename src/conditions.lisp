@@ -56,7 +56,8 @@ streamed (:want-stream) body, which the caller already holds."))
           :documentation "The condition that ended the I/O thread, or NIL."))
   (:default-initargs :message "the client's I/O thread ended")
   (:report (lambda (c s)
-             (format s "~A~@[: ~A~]" (http-error-message c)
+             ;; not exported by http-protocol yet (http-protocol#72)
+             (format s "~A~@[: ~A~]" (http-protocol::http-error-message c)
                      (io-loop-error-cause c))))
   (:documentation
    "The I/O thread of an ASYNC-IO-GROUP ended while this request ran on it.

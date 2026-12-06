@@ -698,7 +698,7 @@
   (ensure-http2)
   (ensure-fast-websocket)
   (ignore-errors (%ensure-h2-ws-stream-class)) ; connect-async reports a missing one
-  (let* ((worker (%group-pick-worker group nil))
+  (let* ((worker (%group-take-worker group))
          (lock (bt:make-lock "async-ws-connect"))
          (cv (bt:make-condition-variable :name "async-ws-connect"))
          (result nil) (err nil) (done nil))
