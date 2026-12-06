@@ -1,14 +1,19 @@
 (in-package #:http-backend-async)
 
-;;; Blocking SEND on the async engine: run the event loop until the attempt
-;;; finishes. Retries use protocol HTTP-RETRY / HTTP-TIMEOUT.
+;;; Blocking SEND on the async engine. Retries use protocol HTTP-RETRY /
+;;; HTTP-TIMEOUT.
 ;;;
-;;; :WANT-STREAM T returns as soon as the headers arrive, with the live
-;;; ASYNC-BODY-INPUT-STREAM as the body (#70). On a loop made for this call,
-;;; a pump thread keeps running the loop until the body ends (EOF, error,
-;;; CLOSE by the reader, or a timeout). When the caller bound a loop
-;;; (event-protocol:*event-loop*), a streamed request gets a private loop of
-;;; the same backend instead: another thread must never run the caller's.
+;;; With no loop bound by the caller (the usual case), each attempt runs on
+;;; the client's ASYNC-IO-GROUP (io-group.lisp, #105): one long-lived I/O
+;;; thread and loop shared by every calling thread. :WANT-STREAM T returns at
+;;; the headers with the live ASYNC-BODY-INPUT-STREAM as the body (#70); the
+;;; I/O loop feeds it, the caller reads it.
+;;;
+;;; When the caller bound a loop (event-protocol:*event-loop*) the attempt
+;;; runs that loop on the caller's thread, as before. A streamed request
+;;; there gets a private loop of the same backend and a pump thread: another
+;;; thread must never run the caller's loop. An event backend without
+;;; WAKE-CALL cannot run a shared loop either: it gets a loop per attempt.
 
 (defun %spawn-stream-pump (backend event-backend event-loop handle feed
                            total-timer)
@@ -170,9 +175,29 @@
       (tls-ragged-eof-error-response condition)
       (error condition)))
 
+(defun %blocking-io-group (client request)
+  "The ASYNC-IO-GROUP this blocking SEND runs on, or NIL to run a loop on the
+   caller's thread (the caller bound one, or the backend has no WAKE-CALL)."
+  (let ((bound (and event-protocol:*event-backend* event-protocol:*event-loop*)))
+    (cond
+      ((and bound *io-worker*
+            (eq event-protocol:*event-loop* (io-worker-event-loop *io-worker*)))
+       ;; RUN cannot be entered again from one of its own callbacks.
+       (error 'http-error
+              :message "blocking SEND on the I/O thread (in a request callback) would deadlock: use SEND-ASYNC there"))
+      (bound nil)
+      (t (%usable-io-group client request)))))
+
+(defun %send-attempt (group backend client request timeout-seconds)
+  (if group
+      (%send-on-group group backend client request :timeout-seconds timeout-seconds)
+      (%await-send-async backend client request :timeout-seconds timeout-seconds)))
+
 (defmethod send ((backend async-backend) client request &key)
-  "Blocking send: await SEND-ASYNC with HTTP-RETRY backoff."
-  (let* ((retry (effective-retry request client))
+  "Blocking send: await SEND-ASYNC with HTTP-RETRY backoff. Without a loop
+   bound by the caller it runs on CLIENT-IO-GROUP's I/O thread."
+  (let* ((group (%blocking-io-group client request))
+         (retry (effective-retry request client))
          ;; Only a :TOTAL cap bounds the wait: a streamed body that keeps
          ;; arriving under a :READ (idle) timeout is never cut off.
          (total-s (%timeout-seconds request client))
@@ -182,8 +207,7 @@
     (loop
       (incf attempt)
       (handler-case
-          (let ((res (%await-send-async backend client request
-                                        :timeout-seconds total-s)))
+          (let ((res (%send-attempt group backend client request total-s)))
             (setf last-response res)
             (let ((status (response-status res)))
               (if (retry-should-retry-p retry attempt
@@ -195,6 +219,8 @@
                     (%sleep-retry (retry-delay-seconds retry attempt
                                                        :response res)))
                   (return-from send res))))
+        (http-client-closed-error (e)
+          (return-from send (error e)))
         (http-error (e)
           (setf last-condition e)
           (if (retry-should-retry-p retry attempt
