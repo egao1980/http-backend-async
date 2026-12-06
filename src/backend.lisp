@@ -630,11 +630,7 @@ reader never waits on a request that no longer runs.")
                                                   :key #'car :test #'string-equal))))
                    (unless (assoc "host" headers :test #'string-equal)
                      (setf headers
-                           (acons "host"
-                                  (if (or (and (string-equal scheme "http") (= port 80))
-                                          (and (string-equal scheme "https") (= port 443)))
-                                      host
-                                      (format nil "~A:~A" host port))
+                           (acons "host" (host-header-value host port scheme)
                                   headers)))
                    ;; Cleartext HTTP via proxy: Proxy-Authorization (dexador).
                    (setf headers (add-proxy-authorization headers route))

@@ -84,12 +84,7 @@
                  (not (assoc "accept-encoding" headers :test #'string-equal)))
         (setf headers (acons "accept-encoding" accept-encoding-header headers)))
       (setf headers
-            (acons "host"
-                   (if (or (and (string-equal scheme "http") (= port 80))
-                           (and (string-equal scheme "https") (= port 443)))
-                       host
-                       (format nil "~A:~A" host port))
-                   headers)
+            (acons "host" (host-header-value host port scheme) headers)
             headers (inject-cookie-header headers cookie-jar
                                           (quri:render-uri uri)))
       (values new-method uri headers new-body

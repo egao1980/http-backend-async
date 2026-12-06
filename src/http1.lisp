@@ -14,6 +14,16 @@
              :message (format nil "unsupported scheme ~A" scheme)))
     (values host port scheme)))
 
+(defun host-header-value (host port scheme)
+  "The Host header for HOST (bare, as %URI-HOST-PORT gives it) at PORT:
+   an IPv6 literal in brackets (RFC 3986 §3.2.2, RFC 9110 §7.2), the port
+   left out when it is SCHEME's default (#104)."
+  (let ((h (if (find #\: host) (format nil "[~A]" host) host)))
+    (if (or (and (string-equal scheme "http") (eql port 80))
+            (and (string-equal scheme "https") (eql port 443)))
+        h
+        (format nil "~A:~A" h port))))
+
 (defun %header-alist (headers)
   (loop for pair in headers
         for name = (string-downcase
