@@ -144,6 +144,15 @@
         (h2-write-data session stream #(4) :end-stream t)
         (ok (plusp (length (http-backend-async::h2-pump-take-out pump)))))))
 
+(deftest h2-whole-body-sends-content-length
+  (flet ((cl (headers body end-stream)
+           (cdr (assoc "content-length" (http-backend-async::%h2-body-headers headers body end-stream)
+                       :test #'string-equal))))
+    (ok (equal "3" (cl '(("content-type" . "x")) #(1 2 3) t)))
+    (ok (equal "9" (cl '(("Content-Length" . "9")) #(1 2 3) t)) "the caller's value stays")
+    (ok (null (cl '() #(1 2 3) nil)) "streaming: length unknown")
+    (ok (null (cl '() nil t)))))
+
 (deftest http2-live-want-stream
   "Live H2 :want-stream — gate with HTTP_ASYNC_H2_LIVE=1."
   (if (not (uiop:getenv "HTTP_ASYNC_H2_LIVE"))

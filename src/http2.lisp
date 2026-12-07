@@ -407,6 +407,14 @@
                          :end-stream (and end-stream last)))))
     stream))
 
+(defun %h2-body-headers (headers body end-stream)
+  "HEADERS plus content-length for a whole BODY sent at once (RFC 9113 §8.1.1
+   allows it; some servers, Cloudflare's DoH among them, answer 400 without)."
+  (if (and end-stream body (plusp (length body))
+           (not (assoc "content-length" headers :test #'string-equal)))
+      (append headers (list (cons "content-length" (princ-to-string (length body)))))
+      headers))
+
 (defun h2-open-request (session method uri headers &key (end-stream t) body)
   "Send HEADERS (+ optional BODY) using protocol MAKE-HTTP2-REQUEST-HEADERS.
 
@@ -415,7 +423,8 @@
    H2-WRITE-DATA (streaming / duplex uploads)."
   (let* ((connection (async-h2-session-connection session))
          (fields (%http2-headers-for-lib
-                  (make-http2-request-headers method uri headers)))
+                  (make-http2-request-headers method uri
+                                              (%h2-body-headers headers body end-stream))))
          (open (find-symbol "OPEN-HTTP2-STREAM" :http2/core))
          (no-body (or (null body) (zerop (length body))))
          (stream (funcall open connection fields

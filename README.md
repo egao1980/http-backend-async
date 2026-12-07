@@ -93,6 +93,8 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
 
 ## Client TLS options *(0.5.0)*
 
+HTTP/2 requests with a whole body now send `content-length` (some servers, Cloudflare DoH among them, answer 400 without it).
+
 Keys in the client's `:defaults` plist:
 
 - `:tls-context`: a cl+ssl `SSL_CTX` the client's TLS sessions are made
