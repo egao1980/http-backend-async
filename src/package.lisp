@@ -42,6 +42,13 @@
   (:export #:async-backend
            #:*strict-tls-eof*
            #:tls-ragged-eof-error
+           #:tls-verify-error
+           #:tls-verify-error-host
+           #:tls-peer-check-error
+           #:tls-peer-check-error-host
+           #:tls-peer-check-error-cause
+           #:tls-peer-certificate-der
+           #:client-pool-tag
            #:tls-ragged-eof-error-response
            #:make-async-backend
            #:*event-backend-maker*

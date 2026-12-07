@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.4.0"
+  :version "0.5.0"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "egao1980"
   :license "MIT"
@@ -13,6 +13,7 @@
                "alexandria"
                "bordeaux-threads"
                "trivial-gray-streams"
+               "trivial-garbage"
                "cffi"
                "usocket"
                ;; not cl+ssl directly: cl-stack-ssl points cl+ssl at its own
@@ -89,6 +90,7 @@
                (:file "loop-group-test")
                (:file "soft-load-test")
                (:file "websocket-test")
+               (:file "tls-options-test")
                (:file "live-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)

@@ -91,6 +91,37 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Client TLS options *(0.5.0)*
+
+Keys in the client's `:defaults` plist:
+
+- `:tls-context`: a cl+ssl `SSL_CTX` the client's TLS sessions are made
+  from: its trust store (a private CA) and its client certificate (mutual
+  TLS). Default: cl+ssl's global context (the OS store, cl-stack-ssl).
+- `:tls-peer-check`: a function of the server certificate's DER octets and
+  the host, called after verification. A condition it signals ends the
+  request before any octet is sent: `tls-peer-check-error`
+  (`tls-peer-check-error-cause`). Key pinning goes here.
+- `:connect-to`: dial these addresses instead of resolving the host, while
+  SNI and the certificate check keep the URL's host (curl `--connect-to`).
+  An alist `(("dns.example" "192.0.2.1" "2001:db8::1"))` or a function of the
+  host. Direct connections only.
+
+A failed certificate check is `tls-verify-error` (an `http-tls-error`).
+Connections of a client with any of these keys are pooled apart from other
+clients' (`client-pool-tag`).
+
+```lisp
+(let ((ctx (cl+ssl:make-context :verify-location "ca.crt"
+                                :certificate-chain-file "client.crt"
+                                :private-key-file "client.key")))
+  (http:get "https://dns.example/dns-query?dns=..."
+            :client (http:make-http-client
+                     hb :defaults (list :tls-context ctx
+                                        :tls-peer-check #'check-pin
+                                        :connect-to '(("dns.example" "192.0.2.1"))))))
+```
+
 ## Threads and loops
 
 Since 0.3.0 (#105) a blocking `send` (`http:request`, `http:get`, …) with no
