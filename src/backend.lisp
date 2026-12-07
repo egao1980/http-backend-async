@@ -390,6 +390,7 @@ reader never waits on a request that no longer runs.")
    SYMBOL-MACROLET under the old variable names, so each closure captures ST
    instead of dozens of variables: CCL 1.14's arm64 compiler cannot compile
    a closure over 30 or more values (http-backend-async#101)."
+  tls-opts   ; the client's TLS options, read once: (pool-tag context peer-check client)
   https
   verify
   handle
@@ -474,6 +475,13 @@ reader never waits on a request that no longer runs.")
     (multiple-value-bind (host port scheme) (%uri-host-port uri)
       (multiple-value-bind (event-backend event-loop) (%ensure-event-context)
         (let ((st (%make-send-state)))
+          ;; Read here, outside the LABELS: a new capture of CLIENT in them
+          ;; crashes CCL 1.14 arm64 code (http-backend-async#101).
+          (setf (%ss-tls-opts st)
+                (list (client-pool-tag client)
+                      (client-tls-option client :tls-context)
+                      (client-tls-option client :tls-peer-check)
+                      client))
           ;; The request's state lives in ST, not in closed-over variables:
           ;; CCL 1.14's arm64 compiler cannot compile a closure over 30 or
           ;; more values (http-backend-async#101). The names stay as before.
@@ -577,7 +585,7 @@ reader never waits on a request that no longer runs.")
                   read-paused-p nil
                   route (hop-route proxy-url uri)
                   pool-key* (loop-pool-key (concatenate 'string (route-pool-key route)
-                                                        (client-pool-tag client))
+                                                        (first (%ss-tls-opts st)))
                                            event-loop)
                   previous-pool-key nil
                   ;; HTTPS via HTTP proxy → CONNECT then TLS
@@ -1070,7 +1078,8 @@ reader never waits on a request that no longer runs.")
                            (tcp-connect-nb (route-host route) (route-port route)
                                            :addresses (and (eq (route-form route) :direct)
                                                            (client-connect-addresses
-                                                            client (route-host route))))
+                                                            (fourth (%ss-tls-opts st))
+                                                            (route-host route))))
                          (setf sock usock
                                (async-request-socket handle) sock
                                fd (socket-fd sock)
@@ -1194,7 +1203,7 @@ reader never waits on a request that no longer runs.")
                                 ;; inside a tunnel to the origin.
                                 (setf route (hop-route (resolve-proxy proxy-cfg uri) uri)
                                       pool-key* (loop-pool-key (concatenate 'string (route-pool-key route)
-                                                                            (client-pool-tag client))
+                                                                            (first (%ss-tls-opts st)))
                                                                event-loop)
                                       headers (add-proxy-authorization h route)
                                       req-octets (build-request-octets
@@ -1522,8 +1531,8 @@ reader never waits on a request that no longer runs.")
                                      fd host
                                      :verify verify
                                      :alpn-protocols (alpn-offer version-pref)
-                                     :context (client-tls-option client :tls-context)
-                                     :peer-check (client-tls-option client :tls-peer-check)))
+                                     :context (second (%ss-tls-opts st))
+                                     :peer-check (third (%ss-tls-opts st))))
                             (async-request-tls-stream handle) tls
                             phase :tls-hs)
                       (arm-io :write)

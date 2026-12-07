@@ -45,6 +45,17 @@
       (when ctx (cl+ssl:ssl-ctx-free ctx))
       (setf (%tls-origin-done record) t))))
 
+(defmacro %unless-ccl-arm64-fixture-crash (&body body)
+  "BODY makes the cl+ssl server fixture abort a handshake. It reports that
+   with the variadic ERR_set_error, which crashes CCL darwin-arm64
+   (egao1980/cl-stack-systems#104); skipped there, as in https-proxy-test."
+  #+(and ccl darwinarm64-target)
+  (declare (ignore body))
+  #+(and ccl darwinarm64-target)
+  '(skip "CFFI varargs on CCL darwin-arm64 crash the TLS fixture (cl-stack-systems#104)")
+  #-(and ccl darwinarm64-target)
+  `(progn ,@body))
+
 (defun %call-with-tls-origin (fn &key client-ca)
   "Call FN with the port of a one-connection TLS origin → (values result record)."
   (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t
@@ -84,11 +95,13 @@
            (ok (search "host: dns.test" (string-downcase (or (first (%tls-origin-heads record)) "")))))
       (cl+ssl:ssl-ctx-free ctx)))
   (testing "without the context the test CA is not trusted"
-    (let ((res (%call-with-tls-origin (lambda (port) (%tls-get port '())))))
+    (%unless-ccl-arm64-fixture-crash
+     (let ((res (%call-with-tls-origin (lambda (port) (%tls-get port '())))))
       (ok (typep res 'tls-verify-error) (format nil "got ~A" res))
-      (ok (typep res 'http-tls-error))))
+      (ok (typep res 'http-tls-error)))))
   (testing "the certificate is checked against the URL's host"
-    (let ((ctx (%context)))
+    (%unless-ccl-arm64-fixture-crash
+     (let ((ctx (%context)))
       (unwind-protect
            (let ((res (%call-with-tls-origin
                        (lambda (port)
@@ -103,7 +116,7 @@
                                                  eb el :timeout 10)
                                (error (e) e))))))))
              (ok (typep res 'tls-verify-error) (format nil "got ~A" res)))
-        (cl+ssl:ssl-ctx-free ctx)))))
+        (cl+ssl:ssl-ctx-free ctx))))))
 
 (deftest tls-client-certificate
   (let ((with-cert (%context :client t))
@@ -115,11 +128,12 @@
                                       :client-ca (%test-cert "mtls-ca.crt"))
              (ok (%ok-response-p res) (format nil "client certificate sent (got ~A)" res))
              (ok (= 1 (length (%tls-origin-heads record)))))
-           (multiple-value-bind (res record)
-               (%call-with-tls-origin (lambda (port) (%tls-get port (list :tls-context without)))
-                                      :client-ca (%test-cert "mtls-ca.crt"))
-             (ok (typep res 'http-error) (format nil "no certificate: refused (got ~A)" res))
-             (ok (null (%tls-origin-heads record)))))
+           (%unless-ccl-arm64-fixture-crash
+            (multiple-value-bind (res record)
+                (%call-with-tls-origin (lambda (port) (%tls-get port (list :tls-context without)))
+                                       :client-ca (%test-cert "mtls-ca.crt"))
+              (ok (typep res 'http-error) (format nil "no certificate: refused (got ~A)" res))
+              (ok (null (%tls-origin-heads record))))))
       (cl+ssl:ssl-ctx-free with-cert)
       (cl+ssl:ssl-ctx-free without))))
 
@@ -145,6 +159,7 @@
              (ok (equalp der (%pem-der (%test-cert "mtls-server.crt")))
                  "the DER of the server's certificate"))
            (testing "a check that signals ends the request before it is sent"
+            (%unless-ccl-arm64-fixture-crash
              (multiple-value-bind (res record)
                  (%call-with-tls-origin
                   (lambda (port)
@@ -155,7 +170,7 @@
                (ok (typep res 'tls-peer-check-error) (format nil "got ~A" res))
                (ok (and (typep res 'tls-peer-check-error)
                         (typep (tls-peer-check-error-cause res) '%pin-mismatch)))
-               (ok (null (%tls-origin-heads record))))))
+               (ok (null (%tls-origin-heads record)))))))
       (cl+ssl:ssl-ctx-free ctx))))
 
 (defun %pem-der (path)
