@@ -135,6 +135,13 @@ CCL), so look the package up first."
              :message (format nil "DNS failed for ~A: ~A" host e)))))
 
 #+sbcl
+(defun %parse-address (text)
+  "IPv4 or IPv6 address TEXT → the octet vector sb-bsd-sockets dials."
+  (if (find #\: text)
+      (sb-bsd-sockets:make-inet6-address text)
+      (sb-bsd-sockets:make-inet-address text)))
+
+#+sbcl
 (defun %ensure-connected-stream (usock)
   "Attach a binary stream once TCP is connected."
   (let ((stream (usocket:socket-stream usock))
@@ -210,7 +217,7 @@ Returns (values usock :connected|:pending), or (values nil error) on immediate f
       (unless ok
         (ignore-errors (sb-bsd-sockets:socket-close sock))))))
 
-(defun tcp-connect-nb (host port)
+(defun tcp-connect-nb (host port &key addresses)
   "Start TCP connect without blocking the event loop when possible.
 
 Returns (values usocket status) where STATUS is:
@@ -221,7 +228,9 @@ On SBCL, tries each DNS address until one connects or goes pending
 (immediate refusals/unreachable skip to the next; EINPROGRESS stops the walk)."
   #+sbcl
   (return-from tcp-connect-nb
-    (let ((addrs (%resolve-inet-addresses host))
+    (let ((addrs (if addresses
+                     (mapcar #'%parse-address addresses)
+                     (%resolve-inet-addresses host)))
           (last-err nil))
       (dolist (addr addrs
                (error 'http-connection-error
@@ -234,7 +243,7 @@ On SBCL, tries each DNS address until one connects or goes pending
               (return (values usock status-or-err))
               (setf last-err status-or-err))))))
   #-sbcl
-  (let ((usock (tcp-connect host port)))
+  (let ((usock (tcp-connect (or (first addresses) host) port)))
     (set-socket-nonblocking usock t)
     (values usock :connected)))
 

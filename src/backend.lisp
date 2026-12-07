@@ -86,6 +86,40 @@
                (alexandria:remove-from-plist
                 keys :io-loop :io-threads :max-in-flight :max-in-flight-per-host)))))
 
+(defun client-tls-option (client key)
+  "CLIENT's :DEFAULTS value for KEY (:TLS-CONTEXT, :TLS-PEER-CHECK, :CONNECT-TO)."
+  (and client (getf (http-client-defaults client) key)))
+
+(defun client-connect-addresses (client host)
+  "Addresses to dial for HOST from CLIENT's :CONNECT-TO, or NIL (resolve
+   HOST). :CONNECT-TO is an alist ((\"host\" \"addr\" …) …) or a function
+   of HOST → list of address strings or NIL."
+  (let ((map (client-tls-option client :connect-to)))
+    (cond ((null map) nil)
+          ((functionp map) (funcall map host))
+          (t (rest (assoc host map :test #'string-equal))))))
+
+(defvar *pool-tags* (trivial-garbage:make-weak-hash-table :test 'eq :weakness :key)
+  "TLS-CONTEXT / TLS-PEER-CHECK / CONNECT-TO object → its pool tag.")
+(defvar *pool-tag-counter* 0)
+(defvar *pool-tag-lock* (bt:make-lock "http-backend-async pool tags"))
+
+(defun client-pool-tag (client)
+  "\"\" for a client without TLS options; otherwise a suffix that keeps its
+   pooled connections (made with its own context, checks and addresses)
+   apart from every other client's."
+  (let ((objects (loop for key in '(:tls-context :tls-peer-check :connect-to)
+                       for v = (client-tls-option client key)
+                       when v collect v)))
+    (if (null objects)
+        ""
+        (bt:with-lock-held (*pool-tag-lock*)
+          (format nil "~{|tls~D~}"
+                  (mapcar (lambda (o)
+                            (or (gethash o *pool-tags*)
+                                (setf (gethash o *pool-tags*) (incf *pool-tag-counter*))))
+                          objects))))))
+
 (defun client-strict-tls-eof-p (client)
   "CLIENT's :STRICT-TLS-EOF, else *STRICT-TLS-EOF*."
   (let ((defaults (and client (http-client-defaults client))))
@@ -356,6 +390,7 @@ reader never waits on a request that no longer runs.")
    SYMBOL-MACROLET under the old variable names, so each closure captures ST
    instead of dozens of variables: CCL 1.14's arm64 compiler cannot compile
    a closure over 30 or more values (http-backend-async#101)."
+  tls-opts   ; the client's TLS options, read once: (pool-tag context peer-check client)
   https
   verify
   handle
@@ -440,6 +475,13 @@ reader never waits on a request that no longer runs.")
     (multiple-value-bind (host port scheme) (%uri-host-port uri)
       (multiple-value-bind (event-backend event-loop) (%ensure-event-context)
         (let ((st (%make-send-state)))
+          ;; Read here, outside the LABELS: a new capture of CLIENT in them
+          ;; crashes CCL 1.14 arm64 code (http-backend-async#101).
+          (setf (%ss-tls-opts st)
+                (list (client-pool-tag client)
+                      (client-tls-option client :tls-context)
+                      (client-tls-option client :tls-peer-check)
+                      client))
           ;; The request's state lives in ST, not in closed-over variables:
           ;; CCL 1.14's arm64 compiler cannot compile a closure over 30 or
           ;; more values (http-backend-async#101). The names stay as before.
@@ -542,7 +584,9 @@ reader never waits on a request that no longer runs.")
                   headers-delivered-p nil
                   read-paused-p nil
                   route (hop-route proxy-url uri)
-                  pool-key* (loop-pool-key (route-pool-key route) event-loop)
+                  pool-key* (loop-pool-key (concatenate 'string (route-pool-key route)
+                                                        (first (%ss-tls-opts st)))
+                                           event-loop)
                   previous-pool-key nil
                   ;; HTTPS via HTTP proxy → CONNECT then TLS
                   connect-step nil
@@ -1031,7 +1075,11 @@ reader never waits on a request that no longer runs.")
                  (dial-origin ()
                    (handler-case
                        (multiple-value-bind (usock status)
-                           (tcp-connect-nb (route-host route) (route-port route))
+                           (tcp-connect-nb (route-host route) (route-port route)
+                                           :addresses (and (eq (route-form route) :direct)
+                                                           (client-connect-addresses
+                                                            (fourth (%ss-tls-opts st))
+                                                            (route-host route))))
                          (setf sock usock
                                (async-request-socket handle) sock
                                fd (socket-fd sock)
@@ -1154,7 +1202,9 @@ reader never waits on a request that no longer runs.")
                                 ;; only on an absolute-form hop to the proxy, never
                                 ;; inside a tunnel to the origin.
                                 (setf route (hop-route (resolve-proxy proxy-cfg uri) uri)
-                                      pool-key* (loop-pool-key (route-pool-key route) event-loop)
+                                      pool-key* (loop-pool-key (concatenate 'string (route-pool-key route)
+                                                                            (first (%ss-tls-opts st)))
+                                                               event-loop)
                                       headers (add-proxy-authorization h route)
                                       req-octets (build-request-octets
                                                   method uri headers body-octets
@@ -1480,7 +1530,9 @@ reader never waits on a request that no longer runs.")
                                     (make-tls-session
                                      fd host
                                      :verify verify
-                                     :alpn-protocols (alpn-offer version-pref)))
+                                     :alpn-protocols (alpn-offer version-pref)
+                                     :context (second (%ss-tls-opts st))
+                                     :peer-check (third (%ss-tls-opts st))))
                             (async-request-tls-stream handle) tls
                             phase :tls-hs)
                       (arm-io :write)

@@ -33,6 +33,23 @@ streamed (:want-stream) body, which the caller already holds."))
     meets the end returns EOF, as it would without :STRICT-TLS-EOF. Through
     SEND-ASYNC the error callback gets the condition, response included."))
 
+(define-condition tls-verify-error (http-tls-error)
+  ((host :initarg :host :initform nil :reader tls-verify-error-host))
+  (:documentation
+   "The server's certificate failed verification against the client's trust
+    store (or its :TLS-CONTEXT): untrusted chain, wrong host name, expired."))
+
+(define-condition tls-peer-check-error (http-tls-error)
+  ((host :initarg :host :initform nil :reader tls-peer-check-error-host)
+   (cause :initarg :cause :initform nil :reader tls-peer-check-error-cause
+          :documentation "The condition the :TLS-PEER-CHECK function signalled."))
+  (:report (lambda (c s)
+             (format s "TLS peer check refused ~A: ~A"
+                     (tls-peer-check-error-host c) (tls-peer-check-error-cause c))))
+  (:documentation
+   "The client's :TLS-PEER-CHECK function signalled after the handshake
+    (a key pin did not match, say). Nothing of the request was sent."))
+
 (defun %signal-ragged-eof (condition)
   "Signal CONDITION, a TLS-RAGGED-EOF-ERROR, with a CONTINUE restart: →
    T when a handler invoked CONTINUE (accept the body as it is)."

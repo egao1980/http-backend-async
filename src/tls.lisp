@@ -21,6 +21,7 @@
   host
   verify
   (alpn nil) ; negotiated ALPN protocol string or NIL
+  (peer-check nil) ; function (der host) run after verification, or NIL
   (handshake-done-p nil :type boolean)
   ;; Tunneled session (TLS inside TLS: an https origin through an https://
   ;; proxy, #53). The SSL* reads and writes two memory BIOs; TRANSPORT, the
@@ -51,15 +52,19 @@
         (ignore-errors
           (cl+ssl:get-selected-alpn-protocol (tls-session-stream session))))))
 
-(defun make-tls-session (fd host &key (verify t) (alpn-protocols '("h2" "http/1.1")))
+(defun make-tls-session (fd host &key (verify t) (alpn-protocols '("h2" "http/1.1"))
+                                     context peer-check)
   "Create SSL* + socket BIO on nonblocking FD. Does not run handshake.
 
-   ALPN-PROTOCOLS — list of protocol names offered (RFC 7301), default prefer h2."
+   ALPN-PROTOCOLS — list of protocol names offered (RFC 7301), default prefer h2.
+   CONTEXT — SSL_CTX to make the session from (its trust store, client
+   certificate), default cl+ssl's global one. PEER-CHECK — function of the
+   server certificate's DER octets and HOST, called after verification."
   (ensure-tls)
   (cl+ssl:ensure-initialized)
   (let* ((verify* (%verify-arg verify))
          (stream (make-instance 'cl+ssl::ssl-stream :socket fd))
-         (handle (cl+ssl::ssl-new cl+ssl::*ssl-global-context*)))
+         (handle (cl+ssl::ssl-new (or context cl+ssl::*ssl-global-context*))))
     (when (cffi:null-pointer-p handle)
       (error 'http-tls-error :message "SSL_new failed"))
     (handler-case
@@ -73,12 +78,28 @@
           (%make-tls-session :stream stream
                              :handle handle
                              :host host
-                             :verify verify*))
+                             :verify verify*
+                             :peer-check peer-check))
       (error (e)
         (ignore-errors (cl+ssl::ssl-free handle))
         (setf (cl+ssl::ssl-stream-handle stream) nil)
         (error 'http-tls-error
                :message (format nil "TLS setup failed for ~A: ~A" host e))))))
+
+(defun tls-peer-certificate-der (session)
+  "DER octets of the certificate the peer of SESSION sent, or NIL."
+  (let ((x509 (cl+ssl:ssl-stream-x509-certificate (tls-session-stream session))))
+    (unless (or (null x509) (cffi:null-pointer-p x509))
+      (unwind-protect
+           (let ((len (cffi:foreign-funcall "i2d_X509" :pointer x509 :pointer (cffi:null-pointer) :int)))
+             (when (plusp len)
+               (cffi:with-foreign-objects ((buf :uint8 len) (pp :pointer))
+                 (setf (cffi:mem-ref pp :pointer) buf)
+                 (cffi:foreign-funcall "i2d_X509" :pointer x509 :pointer pp :int)
+                 (let ((der (make-array len :element-type '(unsigned-byte 8))))
+                   (dotimes (i len der)
+                     (setf (aref der i) (cffi:mem-aref buf :uint8 i)))))))
+        (cffi:foreign-funcall "X509_free" :pointer x509 :void)))))
 
 (defun %new-memory-bio ()
   "A fresh memory BIO (BIO_s_mem). Empty, a read returns -1 with the retry
@@ -328,9 +349,17 @@
             (tls-session-verify session)
             (tls-session-host session))
          (error (e)
-           (error 'http-tls-error
+           (error 'tls-verify-error
+                  :host (tls-session-host session)
                   :message (format nil "TLS verify failed for ~A: ~A"
                                    (tls-session-host session) e))))
+       (let ((check (tls-session-peer-check session)))
+         (when check
+           (handler-case (funcall check (tls-peer-certificate-der session)
+                                  (tls-session-host session))
+             (error (e)
+               (error 'tls-peer-check-error :host (tls-session-host session)
+                                            :cause e)))))
        (setf (tls-session-handshake-done-p session) t
              (tls-session-alpn session)
              (ignore-errors
