@@ -110,8 +110,14 @@
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
      (let (speedup)
-      (if (< (setf speedup (%cpu-speedup)) 3)
-          (skip (format nil "4 threads spin only ~,1Fx faster than 1: a busy machine" speedup))
+      (cond
+        ((equal "self-hosted" (uiop:getenv "RUNNER_ENVIRONMENT"))
+         ;; Other jobs share that Mac: the ratio swung 0.73-1.03 on main and
+         ;; on unrelated PRs (#116). Hosted runners still run it.
+         (skip "shared self-hosted runner: a throughput ratio is noise there (#116)"))
+        ((< (setf speedup (%cpu-speedup)) 3)
+          (skip (format nil "4 threads spin only ~,1Fx faster than 1: a busy machine" speedup)))
+        (t
           (let ((c1 (make-http-client hb :io-threads 1 :timeout 10))
                 (c4 (make-http-client hb :io-threads 4 :timeout 10))
                 (one 0) (four 0) (ratios '()))
@@ -138,7 +144,7 @@
                            (format nil "median 4-vs-1 ratio ~,2F over ~D pairs"
                                    median (length ratios)))))
                 (close-async-client c1)
-                (close-async-client c4))))))))))
+                (close-async-client c4)))))))))))
 
 (deftest a-busy-loop-does-not-stall-the-group
   "Worker 0 is stuck in a callback for 2 s: a request placed on it waits,

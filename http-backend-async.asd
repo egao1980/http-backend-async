@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.5.0"
+  :version "0.5.1"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "egao1980"
   :license "MIT"
@@ -18,7 +18,9 @@
                "usocket"
                ;; not cl+ssl directly: cl-stack-ssl points cl+ssl at its own
                ;; OpenSSL before cl+ssl loads (a bare cl+ssl took Homebrew's)
-               "cl-stack-ssl")
+               "cl-stack-ssl"
+               ;; address literals (#109)
+               (:version "ip-protocol" "0.1.1"))
   :properties
   (:cl-repo
    (:ci (:with ("http2" "fast-websocket"
@@ -64,6 +66,7 @@
   :serial t
   :components ((:file "package")
                (:file "fixture")
+               (:file "watchdog")
                (:file "socket-test")
                (:file "pool-test")
                (:file "keep-alive-test")
@@ -85,6 +88,7 @@
                (:file "http2-test")
                (:file "h2-mux-test")
                (:file "ipv6-host-test")
+               (:file "connect-test")
                (:file "shared-loop-bench")
                (:file "shared-loop-test")
                (:file "loop-group-test")

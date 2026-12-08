@@ -582,3 +582,16 @@
     (let ((got (cdr (assoc "/big" (car results) :test #'string=))))
       (ok got "the stream ended")
       (ok (eql (length got) 200000) "the whole body arrived"))))
+
+(deftest h2-mux-idle-read-drops-interest
+  "#79: a read that finds no more data on a mux with no streams leaves it
+   disarmed; re-arming :READ kept an idle pooled connection on the loop, so
+   RUN (:STOP-WHEN-IDLE) waited for the server to close it."
+  (let* ((pair (make-mem-pair :pool (make-lru-connection-pool :max-size 4)))
+         (mux (mem-pair-mux pair)))
+    (warm-up pair)
+    (ok (null (http-backend-async::h2-mux-users mux)))
+    (setf (mem-mux-armed mux) :read)
+    (http-backend-async::h2-mux-on-io mux :ok)
+    (ok (null (mem-mux-armed mux)) (format nil "armed: ~S" (mem-mux-armed mux)))
+    (ok (not (mem-mux-closed mux)) "still open for reuse")))

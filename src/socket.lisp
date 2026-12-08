@@ -31,6 +31,19 @@ CCL), so look the package up first."
   (let ((s (%soft-symbol package name)))
     (when (and s (fboundp `(setf ,s))) `(setf ,s))))
 
+;;; A condition's report can itself fail: SBCL's NAME-SERVICE-ERROR report
+;;; calls gai_strerror, an inline in ws2tcpip.h that ws2_32.dll does not
+;;; export, so on Windows printing it signalled UNDEFINED-ALIEN-FUNCTION-ERROR
+;;; and the message lost the host and the cause (#86).
+
+(defun %condition-text (condition)
+  "CONDITION's report, or its type and error code when the report fails."
+  (handler-case (princ-to-string condition)
+    (error ()
+      (let ((errno (let ((fn (%soft :sb-bsd-sockets "NAME-SERVICE-ERROR-ERRNO")))
+                     (and fn (ignore-errors (funcall fn condition))))))
+        (format nil "~(~A~)~@[ (code ~A)~]" (type-of condition) errno)))))
+
 (defun tcp-connect (host port &key timeout)
   "Blocking TCP connect → STREAM-USOCKET. Fallback when NB connect unavailable."
   (handler-case
@@ -40,13 +53,13 @@ CCL), so look the package up first."
              (when timeout (list :timeout timeout)))
     (usocket:ns-error (e)
       (error 'http-connection-error
-             :message (format nil "DNS failed for ~A: ~A" host e)))
+             :message (format nil "DNS failed for ~A: ~A" host (%condition-text e))))
     (usocket:socket-error (e)
       (error 'http-connection-error
-             :message (format nil "connect ~A:~A failed: ~A" host port e)))
+             :message (format nil "connect ~A:~A failed: ~A" host port (%condition-text e))))
     (error (e)
       (error 'http-connection-error
-             :message (format nil "connect ~A:~A failed: ~A" host port e)))))
+             :message (format nil "connect ~A:~A failed: ~A" host port (%condition-text e))))))
 
 (defun poll-error-message (&optional code)
   "Message for a failed poll. Every REGISTER-IO / UPDATE-IO callback here is
@@ -117,14 +130,39 @@ CCL), so look the package up first."
 
 ;;; --- nonblocking connect (SBCL) -------------------------------------------
 
+(defun %address-literal (host)
+  "HOST as an octet vector (4 or 16 octets) when it is an IPv4 or IPv6 address
+literal, brackets allowed ([::1]); else NIL. Parsed by ip-protocol."
+  (when (stringp host)
+    (let ((text (string-trim "[]" host)))
+      (when (and (plusp (length text))
+                 (every (lambda (c) (or (digit-char-p c 16) (member c '(#\: #\.))))
+                        text))
+        (let ((ip (handler-case (stack-ip:parse-ip text)
+                    (stack-ip:ip-error () nil))))
+          (when ip
+            (let* ((n (if (eql 6 (stack-ip:ip-version ip)) 16 4))
+                   (int (stack-ip:ip-integer ip))
+                   (octets (make-array n :element-type '(unsigned-byte 8))))
+              (dotimes (i n octets)
+                (setf (aref octets i)
+                      (ldb (byte 8 (* 8 (- n 1 i))) int))))))))))
+
 #+sbcl
 (defun %resolve-inet-addresses (host)
-  "All A/AAAA addresses for HOST (same family mix as get-host-by-name)."
+  "All A/AAAA addresses for HOST (same family mix as get-host-by-name). An
+address literal is used as it is: SBCL's GET-HOST-BY-NAME asks for IPv4 only,
+so ::1 came back with no address and the connect failed with EADDRNOTAVAIL
+(#109)."
+  (let ((literal (%address-literal host)))
+    (when literal
+      (return-from %resolve-inet-addresses (list literal))))
   (handler-case
       (let* ((ent (sb-bsd-sockets:get-host-by-name
                    (if (stringp host) host (princ-to-string host))))
-             (addrs (or (sb-bsd-sockets:host-ent-addresses ent)
-                        (list (sb-bsd-sockets:host-ent-address ent)))))
+             (addrs (remove nil
+                            (or (sb-bsd-sockets:host-ent-addresses ent)
+                                (list (sb-bsd-sockets:host-ent-address ent))))))
         (unless addrs
           (error 'http-connection-error
                  :message (format nil "DNS returned no addresses for ~A" host)))
@@ -132,14 +170,14 @@ CCL), so look the package up first."
     (http-connection-error (e) (error e))
     (error (e)
       (error 'http-connection-error
-             :message (format nil "DNS failed for ~A: ~A" host e)))))
+             :message (format nil "DNS failed for ~A: ~A" host (%condition-text e))))))
 
 #+sbcl
 (defun %parse-address (text)
   "IPv4 or IPv6 address TEXT → the octet vector sb-bsd-sockets dials."
-  (if (find #\: text)
-      (sb-bsd-sockets:make-inet6-address text)
-      (sb-bsd-sockets:make-inet-address text)))
+  (or (%address-literal text)
+      (error 'http-connection-error
+             :message (format nil "not an IP address: ~A" text))))
 
 #+sbcl
 (defun %ensure-connected-stream (usock)

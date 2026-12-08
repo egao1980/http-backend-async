@@ -672,7 +672,7 @@
   (%async-ws-send-frame connection (or payload #()) :type :ping))
 
 (defmethod close-connection ((connection async-ws-connection) &key code reason)
-  (declare (ignore reason))
+  (declare (ignore code reason))
   (unless (async-ws-closed-p connection)
     (setf (ws-protocol:%connection-ready-state connection) :closing)
     (ignore-errors
@@ -680,7 +680,6 @@
     (%async-ws-schedule
      connection
      (lambda ()
-       (declare (ignore code))
        (%async-ws-teardown connection))))
   t)
 
@@ -725,6 +724,30 @@
                      (setf err (make-condition 'io-loop-error) done t))))
         (when err (error err))
         result))))
+
+(defvar *pump-stop-timeout* 5
+  "Seconds %STOP-PUMP waits for a loop pump thread to end.")
+
+(defun %stop-pump (event-backend event-loop thread)
+  "Stop EVENT-LOOP from its own THREAD and wait for THREAD to end, at most
+   *PUMP-STOP-TIMEOUT* s; warn when it does not. Never DESTROY-THREAD: an
+   async kill inside libuv or malloc leaves their locks held, and macOS 26
+   then aborts the process (#92, cl-stack#464)."
+  (handler-case (event-protocol:wake-call event-backend event-loop
+                                          (lambda () (stop event-backend event-loop)))
+    (error ()
+      (ignore-errors (defer event-backend event-loop
+                       (lambda () (stop event-backend event-loop))))
+      (ignore-errors (wake event-backend event-loop))))
+  (when thread
+    (let ((end (+ (get-internal-real-time)
+                  (* *pump-stop-timeout* internal-time-units-per-second))))
+      (loop while (and (bt:thread-alive-p thread)
+                       (< (get-internal-real-time) end))
+            do (sleep 0.01))
+      (when (bt:thread-alive-p thread)
+        (warn "http-backend-async: loop pump ~A did not stop within ~D s"
+              (bt:thread-name thread) *pump-stop-timeout*)))))
 
 (defmethod connect ((backend async-backend) client url &key transport)
   "Await CONNECT-ASYNC. Without a loop bound by the caller the connection
@@ -780,8 +803,7 @@
               (loop until done do (sleep 0.01))
               (when err
                 (when owns-loop
-                  (ignore-errors (stop event-backend event-loop))
-                  (ignore-errors (bt:destroy-thread pump)))
+                  (%stop-pump event-backend event-loop pump))
                 (error err))
               (when pump
                 (setf (async-ws-loop-thread result) pump))
