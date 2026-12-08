@@ -118,3 +118,11 @@
                          'error)))
           (ok (= before (length (%ws-pump-threads)))
               "the pump thread ended")))))
+
+(deftest ws-client-uses-the-shared-io-group
+  "A blocking WS CONNECT asks CLIENT-IO-GROUP with a WS-CLIENT: no
+   HTTP-CLIENT-DEFAULTS method for it, so it gets the shared group."
+  (let* ((hb (make-instance 'async-backend))
+         (c (make-ws-client hb :transport :http/2)))
+    (ok (eq (http-backend-async:client-io-group nil)
+            (http-backend-async:client-io-group c)))))
