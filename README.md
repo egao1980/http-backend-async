@@ -91,6 +91,21 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.5.1
+
+- An IPv6 literal URL (`http://[::1]:8080/`) connects: literals skip the
+  resolver (SBCL's asks for IPv4 only) and are parsed by `ip-protocol` (#109)
+- A bound `event-protocol:*event-backend*` with no `*event-loop*` gets a loop
+  of its own for a blocking request (#80)
+- A failed lookup names the host on Windows too: a condition whose report
+  fails (`gai_strerror` is not in ws2_32.dll) is described by its type (#86)
+- An idle pooled HTTP/2 connection drops its read interest, so
+  `event-protocol:run` returns once the requests are done (#79)
+- A failed blocking WebSocket `connect` stops its loop pump from the loop
+  thread and joins it; no `destroy-thread` (#92)
+- Tests: a refused connect fails at once (#59); a watchdog prints a test that
+  runs past 180 s (`HTTP_ASYNC_TEST_WATCHDOG`) and the thread backtraces (#78)
+
 ## Client TLS options *(0.5.0)*
 
 HTTP/2 requests with a whole body now send `content-length` (some servers, Cloudflare DoH among them, answer 400 without it).

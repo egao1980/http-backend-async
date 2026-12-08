@@ -95,3 +95,26 @@
            (ok t)) ; peer without ENABLE_CONNECT is acceptable for this smoke
          (error (e)
            (fail (format nil "unexpected: ~A" e))))))))
+
+(defun %ws-pump-threads ()
+  (remove-if-not (lambda (th) (equal "async-ws-event-loop" (bt:thread-name th)))
+                 (bt:all-threads)))
+
+(deftest failed-ws-connect-stops-its-pump
+  "#92: a blocking CONNECT that fails stops its own loop pump from the loop
+   thread and joins it (no DESTROY-THREAD)."
+  (if (not (and (ensure-http2) (http-backend-async::ensure-fast-websocket)))
+      (skip "http2/fast-websocket unavailable")
+      (with-async-test (eb el hb)
+        (declare (ignore el))
+        (let ((before (length (%ws-pump-threads)))
+              (port (%refused-port)))
+          (let ((*event-backend-maker* nil)
+                (event-protocol:*event-backend* eb)
+                (event-protocol:*event-loop* nil))
+            (ok (signals (ws-protocol:connect hb (make-ws-client hb :transport :http/2)
+                                              (format nil "wss://127.0.0.1:~D/ws" port)
+                                              :transport :http/2)
+                         'error)))
+          (ok (= before (length (%ws-pump-threads)))
+              "the pump thread ended")))))

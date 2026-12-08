@@ -517,6 +517,11 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
     (loop
       (multiple-value-bind (n want) (h2-mux-read mux buf)
         (cond
+          ;; The last stream may have finished inside this loop: an idle mux
+          ;; drops its read interest (KICK), so a pooled connection does not
+          ;; keep RUN :STOP-WHEN-IDLE going (#79).
+          ((and (eq want :want-read) (null (h2-mux-users mux)))
+           (return (h2-mux-kick mux)))
           (want (return (%arm-want mux want)))
           ((null n) (return (h2-mux-kick mux)))
           ((zerop n)

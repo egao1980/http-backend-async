@@ -16,6 +16,18 @@
   "Number of accepted TCP clients (for connection-pool reuse tests).")
 (defvar *fixture-request-count* 0
   "Number of HTTP requests served.")
+(defvar *fixture-close-count* 0
+  "Number of client connections the fixture has closed.")
+
+(defun %wait-fixture-closes (n &optional (timeout 5))
+  "Wait until the fixture closed N client connections, at most TIMEOUT s.
+   → T when it did."
+  (loop with end = (+ (get-internal-real-time)
+                      (* timeout internal-time-units-per-second))
+        until (>= *fixture-close-count* n)
+        while (< (get-internal-real-time) end)
+        do (sleep 0.005)
+        finally (return (>= *fixture-close-count* n))))
 
 ;;; Shared async test harness (must load before other test files that use it).
 
@@ -300,7 +312,8 @@
   (setf *fixture-handler* handler
         *fixture-keep-alive* keep-alive
         *fixture-accept-count* 0
-        *fixture-request-count* 0)
+        *fixture-request-count* 0
+        *fixture-close-count* 0)
   (let* ((server (usocket:socket-listen host 0
                                         :reuseaddress t
                                         :element-type '(unsigned-byte 8)))
@@ -326,7 +339,8 @@
                               ;; fired does (#55)
                               (when (eq *fixture-keep-alive* :close-after-response)
                                 (return))))
-                       (ignore-errors (usocket:socket-close client))))
+                       (ignore-errors (usocket:socket-close client))
+                       (incf *fixture-close-count*)))
                  (error ()
                    (when (null *fixture-socket*) (return))))))
            :name "http-backend-async-fixture"))

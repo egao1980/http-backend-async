@@ -152,3 +152,34 @@
           (ok (= 1 *fixture-accept-count*))
           (ok (= 2 *fixture-request-count*))
           (pool-clear pool))))))
+
+(deftest idle-pooled-connection-does-not-keep-run-alive
+  "#79: once every request finished, RUN (:STOP-WHEN-IDLE T) returns; an
+   idle keep-alive connection in the pool holds no watcher on the loop."
+  (let ((http-protocol:*default-connection-pool* nil))
+    (with-http-fixture (nil :keep-alive t)
+      (with-async-test (eb el hb)
+        (let* ((pool (make-lru-connection-pool :max-size 4))
+               (client (make-http-client hb :pool pool))
+               (status nil)
+               (returned nil)
+               ;; a guard thread, so no timer of ours keeps the loop alive
+               (guard (bt:make-thread
+                       (lambda ()
+                         (loop repeat 100 until returned do (sleep 0.1))
+                         (unless returned
+                           (ignore-errors
+                             (event-protocol:wake-call eb el (lambda () (stop eb el))))))
+                       :name "idle-run guard"))
+               (start (get-internal-real-time)))
+          (blackbird:attach (get-async (fixture-url "/ok") :client client)
+                            (lambda (r) (setf status (response-status r))))
+          (event-protocol:run eb el :stop-when-idle t)
+          (setf returned t)
+          (bt:join-thread guard)
+          (let ((secs (%elapsed-since start)))
+            (ok (eql 200 status))
+            (ok (< secs 5) (format nil "RUN returned after ~,1F s" secs)))
+          (ok (= 1 (http-backend-async::lru-pool-count pool))
+              "the connection is pooled")
+          (pool-clear pool))))))

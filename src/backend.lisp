@@ -346,14 +346,16 @@ reader never waits on a request that no longer runs.")
   handle)
 
 (defun %ensure-event-context ()
-  "Return (values event-backend event-loop owned-p). Prefer dynamics; else make
-   a fresh loop from *event-backend-maker*. OWNED-P is true for a fresh loop:
-   the caller runs it and must CLOSE-EVENT-LOOP it when done (a libuv loop
-   holds a kqueue/epoll descriptor until closed)."
+  "Return (values event-backend event-loop owned-p). Prefer dynamics; a bound
+   *EVENT-BACKEND* with no *EVENT-LOOP* gets a fresh loop of its own (#80);
+   else a fresh loop from *event-backend-maker*. OWNED-P is true for a fresh
+   loop: the caller runs it and must CLOSE-EVENT-LOOP it when done (a libuv
+   loop holds a kqueue/epoll descriptor until closed)."
   (let ((eb event-protocol:*event-backend*)
         (el event-protocol:*event-loop*))
     (cond
       ((and eb el) (values eb el nil))
+      (eb (values eb (make-event-loop eb) t))
       (t
        (unless *event-backend-maker*
          (error 'http-error

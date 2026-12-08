@@ -117,13 +117,19 @@
                       (%await-promise
                        (get-async (fixture-url "/v1/models") :client client)
                        eb el))))
+          ;; The probe sees a close that already happened. One that races
+          ;; the request (the POST written before the FIN arrives) it cannot
+          ;; see, and a POST is not replayed (#68): wait for the hang-up.
+          (ok (%wait-fixture-closes 1) "the server hung up")
           (ok (= 200 (response-status
                       (%await-promise
                        (post-async (fixture-url "/v1/chat") :client client
                                                              :content "{}")
                        eb el))))
-          (ok (= 2 *fixture-accept-count*))
-          (ok (= 2 *fixture-request-count*))
+          (ok (= 2 *fixture-accept-count*)
+              (format nil "two connections (accepted ~D)" *fixture-accept-count*))
+          (ok (= 2 *fixture-request-count*)
+              (format nil "two requests (served ~D)" *fixture-request-count*))
           (pool-clear pool))))))
 
 (deftest keep-alive-timeout-retires-idle-connection
@@ -142,7 +148,11 @@
                       (%await-promise
                        (get-async (fixture-url "/v1/models") :client client)
                        eb el))))
-          (ok (= 2 *fixture-accept-count*))
+          ;; 1: the idle socket was reused anyway; 3: an extra dial (#99)
+          (ok (= 2 *fixture-accept-count*)
+              (format nil "two connections (accepted ~D, served ~D requests, closed ~D)"
+                      *fixture-accept-count* *fixture-request-count*
+                      *fixture-close-count*))
           (pool-clear pool))))))
 
 ;;; Without the probe (it can miss a close that races the request, and it
