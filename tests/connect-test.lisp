@@ -80,15 +80,20 @@
       (format nil "~A → ~A" host (http-backend-async::%address-literal host))))
 
 (defun %ipv6-loopback-p ()
-  "T when this host can listen on ::1."
-  (handler-case (progn (usocket:socket-close (usocket:socket-listen "::1" 0)) t)
+  "T when usocket opens a real IPv6 listener on ::1 here. On Windows SBCL it
+   resolves ::1 through gethostbyname, which knows no IPv6, so the fixture
+   would not be listening on ::1 at all."
+  (handler-case
+      (let ((l (usocket:socket-listen "::1" 0)))
+        (unwind-protect (eql 16 (length (usocket:get-local-address l)))
+          (usocket:socket-close l)))
     (error () nil)))
 
 (deftest ipv6-literal-url-connects
   "#109: http://[::1]:PORT/ dials an IPv6 socket (was EADDRNOTAVAIL on macOS:
    SBCL's lookup of ::1 returned no IPv4 address)."
   (if (not (%ipv6-loopback-p))
-      (skip "no IPv6 loopback on this host")
+      (skip "no IPv6 listener on ::1 from usocket here")
       (let ((port (start-http-fixture :host "::1")))
         (unwind-protect
              (with-async-test (eb el hb)
