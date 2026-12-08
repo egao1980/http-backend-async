@@ -606,8 +606,10 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
 (defun client-io-group (client)
   "The ASYNC-IO-GROUP CLIENT's blocking requests run on: its own (made with
    :IO-LOOP :OWN) or the shared one of the event backend. NIL when there is
-   no *EVENT-BACKEND-MAKER*."
-  (let ((defaults (and client (http-client-defaults client))))
+   no *EVENT-BACKEND-MAKER*. CLIENT may be a WS-CLIENT (blocking WS connect),
+   which has no defaults: the shared group."
+  (let ((defaults (and (typep client 'http-protocol:http-client)
+                       (http-client-defaults client))))
     (or (getf defaults :io-group)
         (%shared-io-group))))
 

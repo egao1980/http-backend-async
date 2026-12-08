@@ -91,6 +91,10 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.5.2
+
+- A blocking WS `connect` without a bound loop works again: `client-io-group` takes a `ws-client` (it has no HTTP defaults) and gives the shared group. Since 0.4.0 it signalled `no-applicable-method` for `http-client-defaults`.
+
 ## Fixes in 0.5.1
 
 - An IPv6 literal URL (`http://[::1]:8080/`) connects: literals skip the
