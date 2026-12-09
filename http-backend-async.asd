@@ -1,7 +1,7 @@
 (defsystem "http-backend-async"
   :version "0.5.2"
   :description "Async http-protocol backend on event-protocol (register-io)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "http-protocol" "0.5.0")
                (:version "event-protocol" "0.4.0")
