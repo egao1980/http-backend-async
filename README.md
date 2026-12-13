@@ -94,6 +94,15 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.6.1
+
+- An `https://` origin through an `https://` proxy gets the client's
+  `:tls-context` and `:tls-peer-check`, as a direct origin does (#127).
+  Before, TLS inside the tunnel used the global context and skipped the
+  peer check. The proxy hop itself keeps the global (or carried) context.
+- The caller's global TLS context is read with
+  `cl-stack-ssl:current-global-context` (cl-stack-ssl 3.5.9.14).
+
 ## Changes in 0.6.0
 
 - A blocking `send` (and a blocking WS `connect`) keeps the caller's
