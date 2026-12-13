@@ -52,6 +52,25 @@
         (ignore-errors
           (cl+ssl:get-selected-alpn-protocol (tls-session-stream session))))))
 
+;;; #123: a blocking SEND runs on the client's I/O thread, which does not see
+;;; the caller's dynamic binding of cl+ssl's global context
+;;; (CL+SSL:WITH-GLOBAL-CONTEXT). The caller's value travels with the request.
+
+(defvar *carried-tls-context* nil
+  "The caller's cl+ssl global context (SSL_CTX), bound on the I/O thread
+   around the start of a blocking request (%CAPTURE-SPECIALS), or NIL.")
+
+(defun %caller-tls-context ()
+  "cl+ssl's global context as this thread sees it."
+  cl+ssl::*ssl-global-context*)
+
+(defun %carried-tls-context ()
+  "The context a request started now carries: the caller's
+   *CARRIED-TLS-CONTEXT* when it is not this thread's own global context,
+   else NIL (use the global one, read when the session is made)."
+  (let ((ctx *carried-tls-context*))
+    (and ctx (not (eq ctx (%caller-tls-context))) ctx)))
+
 (defun make-tls-session (fd host &key (verify t) (alpn-protocols '("h2" "http/1.1"))
                                      context peer-check)
   "Create SSL* + socket BIO on nonblocking FD. Does not run handshake.
@@ -109,13 +128,14 @@
       (error 'http-tls-error :message "BIO_new(BIO_s_mem) failed"))
     bio))
 
-(defun make-tunneled-tls-session (transport host &key (verify t) (alpn-protocols '("h2" "http/1.1")))
+(defun make-tunneled-tls-session (transport host &key (verify t) (alpn-protocols '("h2" "http/1.1")) context)
   "TLS to HOST inside TRANSPORT, an established TLS-SESSION: an https origin
    through the CONNECT tunnel of an https:// proxy (TLS inside TLS, #53), as
    urllib3 does. The SSL* reads and writes two memory BIOs and TRANSPORT
    carries their ciphertext, so the proxy relays octets it cannot read.
-   VERIFY and ALPN-PROTOCOLS as for MAKE-TLS-SESSION: the certificate is
-   checked against HOST, the origin. Does not run the handshake.
+   VERIFY, ALPN-PROTOCOLS and CONTEXT as for MAKE-TLS-SESSION: the
+   certificate is checked against HOST, the origin. Does not run the
+   handshake.
 
    The session's :WANT-READ / :WANT-WRITE are those of TRANSPORT's socket;
    TLS-CLOSE closes TRANSPORT too."
@@ -123,7 +143,7 @@
   (cl+ssl:ensure-initialized)
   (let* ((verify* (%verify-arg verify))
          (stream (make-instance 'cl+ssl::ssl-stream :socket nil))
-         (handle (cl+ssl::ssl-new cl+ssl::*ssl-global-context*)))
+         (handle (cl+ssl::ssl-new (or context cl+ssl::*ssl-global-context*))))
     (when (cffi:null-pointer-p handle)
       (error 'http-tls-error :message "SSL_new failed"))
     (handler-case

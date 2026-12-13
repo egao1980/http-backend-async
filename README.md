@@ -94,6 +94,32 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Changes in 0.6.0
+
+- A blocking `send` (and a blocking WS `connect`) keeps the caller's
+  `cl+ssl:with-global-context`. Since 0.3.0 these run on the client's I/O
+  thread, which did not see the caller's binding, so a private CA trusted
+  that way failed with `tls-verify-error` (#123). The context now travels
+  with the request: the direct TLS session, an `https://` proxy hop and TLS
+  inside its tunnel all use it, and its connections are pooled apart.
+  A client's `:tls-context` still wins for the origin.
+- `make-async-backend` signals `unsupported-implementation` (an
+  `http-protocol:unsupported-operation`, operation `:register-io`) on a Lisp
+  whose sockets have no OS descriptor, with a `use-value` restart to return
+  another backend. `socket-fd-supported-p` asks first (#65).
+
+  ```lisp
+  (handler-bind ((http-backend-async:unsupported-implementation
+                   (lambda (c) (use-value (make-other-backend) c))))
+    (http-backend-async:make-async-backend))
+  ```
+
+## Supported implementations
+
+SBCL, CCL, ECL and LispWorks: each has a socket to file descriptor reader
+(`sb-bsd-sockets`, `ccl`, `comm`). ABCL does not (its sockets are Java
+objects): use another HTTP backend there.
+
 ## Fixes in 0.5.2
 
 - A blocking WS `connect` without a bound loop works again: `client-io-group` takes a `ws-client` (it has no HTTP defaults) and gives the shared group. Since 0.4.0 it signalled `no-applicable-method` for `http-client-defaults`.

@@ -425,3 +425,25 @@
                       'http-backend-async::async-backend)))
       #+sbcl (sb-int:unencapsulate 'asdf:operate 'count-calls))
     (ok (zerop calls))))
+
+;;; #65: a Lisp whose sockets have no OS descriptor (ABCL) cannot run this
+;;; backend; MAKE-ASYNC-BACKEND says so, with a USE-VALUE restart.
+
+(deftest make-async-backend-checks-the-implementation
+  #-abcl
+  (ok (socket-fd-supported-p) "this Lisp gives sockets an fd")
+  #+abcl
+  (ok (not (socket-fd-supported-p)))
+  (let ((http-backend-async::*socket-fd-readers* '(("NO-SUCH-PACKAGE-65" "SOCKET-FD"))))
+    (ok (not (socket-fd-supported-p)))
+    (ok (signals (make-async-backend) 'unsupported-implementation))
+    (let ((c (handler-case (make-async-backend) (error (e) e))))
+      (ok (typep c 'unsupported-operation))
+      (ok (eq :register-io (unsupported-operation-operation c)))
+      (ok (equal (lisp-implementation-type) (unsupported-implementation-implementation c)))
+      (ok (search (lisp-implementation-type) (princ-to-string c))))
+    (ok (eq :fallback
+            (handler-bind ((unsupported-implementation
+                             (lambda (c) (use-value :fallback c))))
+              (make-async-backend)))
+        "USE-VALUE returns the caller's value")))

@@ -117,4 +117,7 @@
            #:http-client-closed-error
            #:io-loop-error
            #:io-loop-error-cause
-           #:loop-pool-key))
+           #:loop-pool-key
+           #:unsupported-implementation
+           #:unsupported-implementation-implementation
+           #:socket-fd-supported-p))

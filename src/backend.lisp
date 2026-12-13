@@ -104,21 +104,24 @@
 (defvar *pool-tag-counter* 0)
 (defvar *pool-tag-lock* (bt:make-lock "http-backend-async pool tags"))
 
+(defun %objects-pool-tag (objects)
+  "\"\" for no OBJECTS, else a suffix naming each of them (by identity)."
+  (if (null objects)
+      ""
+      (bt:with-lock-held (*pool-tag-lock*)
+        (format nil "~{|tls~D~}"
+                (mapcar (lambda (o)
+                          (or (gethash o *pool-tags*)
+                              (setf (gethash o *pool-tags*) (incf *pool-tag-counter*))))
+                        objects)))))
+
 (defun client-pool-tag (client)
   "\"\" for a client without TLS options; otherwise a suffix that keeps its
    pooled connections (made with its own context, checks and addresses)
    apart from every other client's."
-  (let ((objects (loop for key in '(:tls-context :tls-peer-check :connect-to)
-                       for v = (client-tls-option client key)
-                       when v collect v)))
-    (if (null objects)
-        ""
-        (bt:with-lock-held (*pool-tag-lock*)
-          (format nil "~{|tls~D~}"
-                  (mapcar (lambda (o)
-                            (or (gethash o *pool-tags*)
-                                (setf (gethash o *pool-tags*) (incf *pool-tag-counter*))))
-                          objects))))))
+  (%objects-pool-tag (loop for key in '(:tls-context :tls-peer-check :connect-to)
+                           for v = (client-tls-option client key)
+                           when v collect v)))
 
 (defun client-strict-tls-eof-p (client)
   "CLIENT's :STRICT-TLS-EOF, else *STRICT-TLS-EOF*."
@@ -148,7 +151,19 @@ program) gives no recursive-operate warnings."
 (defun make-async-backend ()
   "→ a new ASYNC-BACKEND. chipz (gzip / deflate) and TLS load with this system;
 brotli and zstd are loaded the first time, when installed (see
-%LOAD-SOFT-ENCODINGS). Cheap to call per request."
+%LOAD-SOFT-ENCODINGS). Cheap to call per request.
+
+Signals UNSUPPORTED-IMPLEMENTATION on a Lisp whose sockets have no OS
+descriptor (ABCL, #65); restart USE-VALUE returns its value instead."
+  (unless (socket-fd-supported-p)
+    (restart-case (error 'unsupported-implementation)
+      (use-value (value)
+        :report "Return another value (another HTTP backend) instead."
+        :interactive (lambda ()
+                       (format *query-io* "Value (evaluated): ")
+                       (force-output *query-io*)
+                       (list (eval (read *query-io*))))
+        (return-from make-async-backend value))))
   (%load-soft-encodings)
   (make-instance 'async-backend))
 
@@ -480,10 +495,16 @@ reader never waits on a request that no longer runs.")
           ;; Read here, outside the LABELS: a new capture of CLIENT in them
           ;; crashes CCL 1.14 arm64 code (http-backend-async#101).
           (setf (%ss-tls-opts st)
-                (list (client-pool-tag client)
-                      (client-tls-option client :tls-context)
-                      (client-tls-option client :tls-peer-check)
-                      client))
+                ;; CARRIED: the caller's cl+ssl global context when a blocking SEND
+                ;; brought it to the I/O thread (#123). It keeps its connections
+                ;; in a pool of their own.
+                (let ((carried (%carried-tls-context)))
+                  (list (concatenate 'string (client-pool-tag client)
+                                     (%objects-pool-tag (and carried (list carried))))
+                        (or (client-tls-option client :tls-context) carried)
+                        (client-tls-option client :tls-peer-check)
+                        client
+                        carried)))
           ;; The request's state lives in ST, not in closed-over variables:
           ;; CCL 1.14's arm64 compiler cannot compile a closure over 30 or
           ;; more values (http-backend-async#101). The names stay as before.
@@ -1528,7 +1549,8 @@ reader never waits on a request that no longer runs.")
                                     (make-tunneled-tls-session
                                      tls host
                                      :verify verify
-                                     :alpn-protocols (alpn-offer version-pref))
+                                     :alpn-protocols (alpn-offer version-pref)
+                                     :context (fifth (%ss-tls-opts st)))
                                     (make-tls-session
                                      fd host
                                      :verify verify
@@ -1728,7 +1750,8 @@ reader never waits on a request that no longer runs.")
                       ;; handshake comes back here with TLS set.
                       (setf tls (make-tls-session fd (route-host route)
                                                   :verify verify
-                                                  :alpn-protocols '("http/1.1"))
+                                                  :alpn-protocols '("http/1.1")
+                                                  :context (fifth (%ss-tls-opts st)))
                             (async-request-tls-stream handle) tls
                             phase :proxy-tls-hs)
                       (arm-io :write)

@@ -33,6 +33,22 @@ streamed (:want-stream) body, which the caller already holds."))
     meets the end returns EOF, as it would without :STRICT-TLS-EOF. Through
     SEND-ASYNC the error callback gets the condition, response included."))
 
+;;; Lisps this backend cannot run on (#65).
+
+(define-condition unsupported-implementation (unsupported-operation)
+  ((implementation :initarg :implementation
+                   :initform (lisp-implementation-type)
+                   :reader unsupported-implementation-implementation))
+  (:default-initargs :operation :register-io)
+  (:report (lambda (c s)
+             (format s "http-backend-async does not run on ~A: its sockets have no OS descriptor for event-protocol:register-io; use another HTTP backend"
+                     (unsupported-implementation-implementation c))))
+  (:documentation
+   "This Lisp's sockets have no OS file descriptor (ABCL: Java objects), so
+    the event loop cannot watch them. Signalled by MAKE-ASYNC-BACKEND, with a
+    USE-VALUE restart (return another backend instead). See
+    SOCKET-FD-SUPPORTED-P."))
+
 (define-condition tls-verify-error (http-tls-error)
   ((host :initarg :host :initform nil :reader tls-verify-error-host))
   (:documentation
