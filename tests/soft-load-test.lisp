@@ -26,8 +26,7 @@
                             (bt:with-lock-held (lock) (incf loads))
                             (apply f args)))
       ;; Global values: the threads do not see a LET binding.
-      (setf http-backend-async::*soft-encodings-tried* nil
-            http-backend-async::*fast-websocket-loaded* nil)
+      (setf http-backend-async::*fast-websocket-loaded* nil)
       (unwind-protect
            (let ((threads
                    (loop repeat 8
@@ -39,10 +38,8 @@
                                   :name "soft-load-test"))))
              (dolist (th threads) (%join th 30))
              (ok (= 1 peak) (format nil "ASDF entered by ~D threads at once" peak))
-             ;; brotli + zstd once, fast-websocket once
-             (ok (<= loads 3) (format nil "~D soft loads" loads))
-             (ok (eq t http-backend-async::*soft-encodings-tried*)))
+             ;; fast-websocket once (br / zstd load with the system, #120)
+             (ok (<= loads 1) (format nil "~D soft loads" loads)))
         (sb-int:unencapsulate 'asdf:component-loaded-p 'soft-load-test)
         (sb-int:unencapsulate 'asdf:find-system 'soft-load-test)
-        (sb-int:unencapsulate 'http-backend-async::soft-load-system 'soft-load-test)
-        (setf http-backend-async::*soft-encodings-tried* t)))))
+        (sb-int:unencapsulate 'http-backend-async::soft-load-system 'soft-load-test)))))

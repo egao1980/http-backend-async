@@ -1,11 +1,12 @@
 (in-package #:http-backend-async)
 
-;;; Optional systems loaded on first use (brotli / zstd, http2/client,
-;;; fast-websocket). ASDF is not thread-safe, and the first requests may come
-;;; from several threads at once (#107): every such load runs under one
-;;; recursive lock, http-protocol's *CODING-PROBE-LOCK* when it has one
-;;; (0.5.2, http-protocol#69), so its content-coding probe and these never
-;;; run ASDF together.
+;;; Optional systems loaded on first use (http2/client, fast-websocket; the
+;;; content codings are plain dependencies since #120). ASDF is not
+;;; thread-safe, and the first requests may come from several threads at
+;;; once (#107): every such load runs under one recursive lock,
+;;; http-protocol's *CODING-PROBE-LOCK* when it has one (0.5.2,
+;;; http-protocol#69), so its content-coding probe and these never run ASDF
+;;; together.
 
 (defvar *soft-load-lock*
   (let ((s (find-symbol "*CODING-PROBE-LOCK*" :http-protocol)))

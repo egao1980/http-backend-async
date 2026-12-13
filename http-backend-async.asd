@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.6.2"
+  :version "0.6.3"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -20,11 +20,16 @@
                ;; OpenSSL before cl+ssl loads (a bare cl+ssl took Homebrew's)
                (:version "cl-stack-ssl" "3.5.9.15")
                ;; address literals (#109)
-               (:version "ip-protocol" "0.1.1"))
+               (:version "ip-protocol" "0.1.1")
+               ;; br and zstd: loaded here, never at run time, so making a backend
+               ;; inside a running ASDF operation (a consumer's test-op) does not call
+               ;; OPERATE again (#120). Their natives are optional: absent, the coding
+               ;; is left out of Accept-Encoding.
+               (:version "http-encoding-brotli" "0.1.2")
+               (:version "http-encoding-zstd" "0.1.2"))
   :properties
   (:cl-repo
-   (:ci (:with ("http2" "fast-websocket"
-                "http-encoding-brotli" "cl-stack-brotli")
+   (:ci (:with ("http2" "fast-websocket")
          ;; The event backend is a matrix choice: a local `cl-repo test`
          ;; installs and loads the same one CI does.
          :env (("HTTP_ASYNC_EVENT_BACKEND" :default "libuv"
