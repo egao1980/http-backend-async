@@ -55,6 +55,9 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
   bare number is `:total`; no timeout is the protocol default (30 s total);
   `(:connect 30 :read 300)` has no total cap. Errors are `http-timeout-error`
   ("connect timed out …", "read timed out: no data for N s …").
+- Headers: client headers, then request headers. A request header replaces
+  the client headers of the same name; a `nil` value removes the name. The
+  default `User-Agent` comes from http-protocol (`*default-user-agent*`).
 - Blocking `send` with `:want-stream t` returns when the headers arrive; the
   body is the live stream (SSE events reach the reader as they arrive). The
   client's I/O loop feeds it (see [Threads and loops](#threads-and-loops));
