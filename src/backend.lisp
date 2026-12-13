@@ -128,30 +128,10 @@
   (let ((defaults (and client (http-client-defaults client))))
     (getf defaults :strict-tls-eof *strict-tls-eof*)))
 
-(defvar *soft-encodings-tried* nil
-  "T once MAKE-ASYNC-BACKEND has tried the optional encoding systems.")
-
-(defparameter +soft-encoding-systems+ '("http-encoding-brotli" "http-encoding-zstd")
-  "Optional content-encoding systems MAKE-ASYNC-BACKEND loads when installed.")
-
-(defun %load-soft-encodings ()
-  "Load each of +SOFT-ENCODING-SYSTEMS+ that is installed and not yet loaded,
-once per image. An absent or broken system is skipped. Later calls do not
-touch ASDF, so making a backend inside a running operation (a test-op, a
-program) gives no recursive-operate warnings."
-  (unless *soft-encodings-tried*
-    ;; Under the lock, flag set after the loads: a second thread waits for
-    ;; them instead of sending while ASDF still runs (#107).
-    (with-soft-load-lock ()
-      (unless *soft-encodings-tried*
-        (dolist (name +soft-encoding-systems+)
-          (soft-load-system name))
-        (setf *soft-encodings-tried* t)))))
-
 (defun make-async-backend ()
-  "→ a new ASYNC-BACKEND. chipz (gzip / deflate) and TLS load with this system;
-brotli and zstd are loaded the first time, when installed (see
-%LOAD-SOFT-ENCODINGS). Cheap to call per request.
+  "→ a new ASYNC-BACKEND. The content codings (chipz gzip / deflate, brotli,
+zstd) and TLS load with this system, so this never calls ASDF: safe inside a
+running operation such as a test-op (#120). Cheap to call per request.
 
 Signals UNSUPPORTED-IMPLEMENTATION on a Lisp whose sockets have no OS
 descriptor (ABCL, #65); restart USE-VALUE returns its value instead."
@@ -164,7 +144,6 @@ descriptor (ABCL, #65); restart USE-VALUE returns its value instead."
                        (force-output *query-io*)
                        (list (eval (read *query-io*))))
         (return-from make-async-backend value))))
-  (%load-soft-encodings)
   (make-instance 'async-backend))
 
 (defclass async-pooled-connection ()

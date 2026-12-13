@@ -27,7 +27,7 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
   through CONNECT, and the request inside the tunnel never carries
   `Proxy-Authorization`. A hop to another origin (scheme, host or port) drops
   `Authorization`; `Cookie` comes from the jar for the new URL
-- Content-Encoding decode (chipz; soft-load br/zstd)
+- Content-Encoding decode: gzip / deflate (chipz), br, zstd — all load with the system, none at run time (#120)
 - HTTP/1 framing (#91): interim responses (`100 Continue`, `103 Early Hints`,
   any 1xx but `101`) are skipped, so the final response is the one returned
   (RFC 9110 §15.2). A transfer coding other than `chunked`

@@ -412,10 +412,15 @@
                       (format nil "descriptors ~D -> ~D over 100 sends" before after))
                   (skip "no fd directory on this platform")))))))))
 
-(deftest test-make-async-backend-touches-asdf-once
-  "#52: after the first call, MAKE-ASYNC-BACKEND does not call ASDF again."
-  (http-backend-async::make-async-backend)
-  (ok (eq t http-backend-async::*soft-encodings-tried*))
+(deftest test-make-async-backend-never-touches-asdf
+  "#52, #120: br and zstd load with the system, so MAKE-ASYNC-BACKEND never
+   calls ASDF (no recursive OPERATE inside a consumer's test-op)."
+  (let ((deps (asdf:system-depends-on (asdf:find-system "http-backend-async"))))
+    (dolist (name '("http-encoding-brotli" "http-encoding-zstd"))
+      (ok (find name deps :test #'equal
+                          :key (lambda (d) (if (consp d) (second d) d)))
+          (format nil "~A is a dependency" name))
+      (ok (asdf:component-loaded-p name) (format nil "~A loaded" name))))
   (let ((calls 0))
     #+sbcl (sb-int:encapsulate 'asdf:operate 'count-calls
                                (lambda (f &rest args) (incf calls) (apply f args)))
