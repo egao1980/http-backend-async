@@ -658,8 +658,8 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   client)
 
 (defun shutdown-io-groups ()
-  "Close every I/O group, shared and owned. Runs at process exit; the next
-   blocking request starts a new shared group."
+  "Close every I/O group, shared and owned. Runs at process exit and before
+   the image is saved; the next blocking request starts a new shared group."
   (let (groups)
     (bt2:with-lock-held (*io-groups-lock*)
       (setf groups (append (loop for g being the hash-values of *shared-io-groups*
@@ -671,5 +671,16 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
       (ignore-errors (close-io-group g)))
     (length groups)))
 
-#+sbcl (pushnew 'shutdown-io-groups sb-ext:*exit-hooks*)
-#+ccl (pushnew 'shutdown-io-groups ccl:*lisp-cleanup-functions*)
+;;; At exit, and before the image is saved (#114): SBCL will not save with
+;;; an I/O thread running. The saved image starts a new shared group with
+;;; its first blocking request; a client's own group stays closed.
+;;; uiop:dump-image saves through the Lisp's own save, so these hooks cover
+;;; both ways to save on SBCL and CCL.
+#+sbcl (progn
+         (pushnew 'shutdown-io-groups sb-ext:*exit-hooks*)
+         (pushnew 'shutdown-io-groups sb-ext:*save-hooks*))
+#+ccl (progn
+        (pushnew 'shutdown-io-groups ccl:*lisp-cleanup-functions*)
+        (pushnew 'shutdown-io-groups ccl:*save-exit-functions*))
+
+#-(or sbcl ccl) (uiop:register-image-dump-hook 'shutdown-io-groups)
