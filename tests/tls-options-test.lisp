@@ -183,6 +183,61 @@
              :encoding :base64)
             '(vector (unsigned-byte 8)))))
 
+(deftest https-proxy-tunnel-takes-the-clients-tls-options
+  "#127: a client's :tls-context and :tls-peer-check reach the origin's TLS
+   inside an https:// proxy tunnel. The proxy hop keeps the global context."
+  (testing ":tls-context: the origin is checked against the client's CA"
+    (%unless-ccl-arm64-fixture-crash
+      ;; trusts mtls-ca only: not the CA that signed origin.crt
+      (let ((ctx (%context)))
+        (unwind-protect
+             (multiple-value-bind (port thread record listener) (%start-tls-proxy)
+               (let* ((res (first (%call-trusting-test-ca
+                                   (lambda ()
+                                     (%https-proxy-get '("https://origin.test/path") port
+                                                       :verify t
+                                                       :defaults (list :tls-context ctx))))))
+                      (record (%finish-tls-proxy thread record listener)))
+                 (ok (typep res 'http-tls-error)
+                     (format nil "origin certificate refused (got ~A)" res))
+                 (ok (%starts-with-p "CONNECT origin.test:443" (%pr-inside record))
+                     "the proxy hop, on the global context, went through")
+                 (ok (null (%pr-origin record)) "no request reached the origin")))
+          (cl+ssl:ssl-ctx-free ctx)))))
+  (testing ":tls-peer-check sees the origin's certificate"
+    (let ((seen '()))
+      (multiple-value-bind (port thread record listener) (%start-tls-proxy)
+        (let* ((res (first (%call-trusting-test-ca
+                            (lambda ()
+                              (%https-proxy-get '("https://origin.test/path") port
+                                                :verify t
+                                                :defaults (list :tls-peer-check
+                                                                (lambda (der host)
+                                                                  (push (list der host) seen))))))))
+               (record (%finish-tls-proxy thread record listener)))
+          (ok (%ok-response-p res) (format nil "200 through the tunnel (got ~A)" res))
+          (ok (equal '("origin.test") (mapcar #'second seen))
+              (format nil "called once, for the origin (~S)" (mapcar #'second seen)))
+          (ok (equalp (first (first seen)) (%pem-der (%test-cert "origin.crt")))
+              "the DER of the origin's certificate")
+          (ok (null (%pr-error record)) (format nil "fixture: ~A" (%pr-error record)))))))
+  (testing "a peer check that signals ends the request before it is sent"
+    (%unless-ccl-arm64-fixture-crash
+      (multiple-value-bind (port thread record listener) (%start-tls-proxy)
+        (let* ((res (first (%call-trusting-test-ca
+                            (lambda ()
+                              (%https-proxy-get '("https://origin.test/path") port
+                                                :verify t
+                                                :defaults (list :tls-peer-check
+                                                                (lambda (der host)
+                                                                  (declare (ignore der host))
+                                                                  (error '%pin-mismatch))))))))
+               (record (%finish-tls-proxy thread record listener)))
+          (ok (typep res 'tls-peer-check-error) (format nil "got ~A" res))
+          (ok (and (typep res 'tls-peer-check-error)
+                   (typep (tls-peer-check-error-cause res) '%pin-mismatch)))
+          (ok (null (%pr-origin record)) "no request reached the origin"))))))
+
 (deftest tls-options-keep-pools-apart
   (let ((plain (make-http-client (make-async-backend)))
         (pinned (make-http-client (make-async-backend)

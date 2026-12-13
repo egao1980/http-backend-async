@@ -210,15 +210,17 @@
       (ignore-errors (bt:destroy-thread thread)))
     record))
 
-(defun %https-proxy-get (urls port &key verify pool (proxy-host "127.0.0.1"))
+(defun %https-proxy-get (urls port &key verify pool (proxy-host "127.0.0.1") defaults)
   "GET each of URLS through the https:// proxy https://user:secret@PROXY-HOST:PORT.
+   DEFAULTS: the client's :defaults (TLS options).
    → list of responses (or the condition that ended the first failing one)."
   (with-async-test (eb el hb)
     (let ((client (make-http-client
                    hb
                    :proxy (format nil "https://user:secret@~A:~D" proxy-host port)
                    :verify verify
-                   :pool pool)))
+                   :pool pool
+                   :defaults defaults)))
       (loop for url in urls
             for res = (handler-case
                           (%await-promise (get-async url :client client) eb el

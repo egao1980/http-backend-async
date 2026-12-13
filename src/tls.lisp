@@ -62,7 +62,7 @@
 
 (defun %caller-tls-context ()
   "cl+ssl's global context as this thread sees it."
-  cl+ssl::*ssl-global-context*)
+  (cl-stack-ssl:current-global-context))
 
 (defun %carried-tls-context ()
   "The context a request started now carries: the caller's
@@ -83,7 +83,7 @@
   (cl+ssl:ensure-initialized)
   (let* ((verify* (%verify-arg verify))
          (stream (make-instance 'cl+ssl::ssl-stream :socket fd))
-         (handle (cl+ssl::ssl-new (or context cl+ssl::*ssl-global-context*))))
+         (handle (cl+ssl::ssl-new (or context (cl-stack-ssl:current-global-context)))))
     (when (cffi:null-pointer-p handle)
       (error 'http-tls-error :message "SSL_new failed"))
     (handler-case
@@ -128,13 +128,13 @@
       (error 'http-tls-error :message "BIO_new(BIO_s_mem) failed"))
     bio))
 
-(defun make-tunneled-tls-session (transport host &key (verify t) (alpn-protocols '("h2" "http/1.1")) context)
+(defun make-tunneled-tls-session (transport host &key (verify t) (alpn-protocols '("h2" "http/1.1")) context peer-check)
   "TLS to HOST inside TRANSPORT, an established TLS-SESSION: an https origin
    through the CONNECT tunnel of an https:// proxy (TLS inside TLS, #53), as
    urllib3 does. The SSL* reads and writes two memory BIOs and TRANSPORT
    carries their ciphertext, so the proxy relays octets it cannot read.
-   VERIFY, ALPN-PROTOCOLS and CONTEXT as for MAKE-TLS-SESSION: the
-   certificate is checked against HOST, the origin. Does not run the
+   VERIFY, ALPN-PROTOCOLS, CONTEXT and PEER-CHECK as for MAKE-TLS-SESSION:
+   the certificate is checked against HOST, the origin. Does not run the
    handshake.
 
    The session's :WANT-READ / :WANT-WRITE are those of TRANSPORT's socket;
@@ -143,7 +143,7 @@
   (cl+ssl:ensure-initialized)
   (let* ((verify* (%verify-arg verify))
          (stream (make-instance 'cl+ssl::ssl-stream :socket nil))
-         (handle (cl+ssl::ssl-new (or context cl+ssl::*ssl-global-context*))))
+         (handle (cl+ssl::ssl-new (or context (cl-stack-ssl:current-global-context)))))
     (when (cffi:null-pointer-p handle)
       (error 'http-tls-error :message "SSL_new failed"))
     (handler-case
@@ -161,6 +161,7 @@
                              :handle handle
                              :host host
                              :verify verify*
+                             :peer-check peer-check
                              :transport transport
                              :rbio rbio
                              :wbio wbio

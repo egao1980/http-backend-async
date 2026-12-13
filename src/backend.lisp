@@ -1550,7 +1550,9 @@ reader never waits on a request that no longer runs.")
                                      tls host
                                      :verify verify
                                      :alpn-protocols (alpn-offer version-pref)
-                                     :context (fifth (%ss-tls-opts st)))
+                                     ;; the client's TLS options, as for a direct origin (#127)
+                                     :context (second (%ss-tls-opts st))
+                                     :peer-check (third (%ss-tls-opts st)))
                                     (make-tls-session
                                      fd host
                                      :verify verify
