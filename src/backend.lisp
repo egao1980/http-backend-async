@@ -681,7 +681,7 @@ reader never waits on a request that no longer runs.")
                                              limit (quri:uri-host uri))))))
                          (t (arm-idle-watchdog (- limit idle)))))))
                  (build-headers-and-body ()
-                   (setf headers (%merge-headers
+                   (setf headers (merge-headers
                                   (protect-headers (http-client-headers client))
                                   (protect-headers (http-request-headers request))))
                    (setf headers (inject-auth-range-headers
