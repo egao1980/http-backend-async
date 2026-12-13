@@ -24,26 +24,6 @@
         h
         (format nil "~A:~A" h port))))
 
-(defun %header-name (pair)
-  (string-downcase (string (if (consp pair) (car pair) pair))))
-
-(defun %header-alist (headers)
-  (loop for pair in headers
-        for name = (%header-name pair)
-        for value = (if (consp pair) (cdr pair) nil)
-        when value
-          collect (cons name (if (or (stringp value) (secret-p value))
-                                 value
-                                 (princ-to-string value)))))
-
-(defun %merge-headers (client-headers request-headers)
-  "Client headers, then request headers. A request header replaces the client
-   headers of the same name; a NIL value removes the name (requests' None)."
-  (let ((names (mapcar #'%header-name request-headers)))
-    (append (remove-if (lambda (pair) (member (car pair) names :test #'string=))
-                       (%header-alist client-headers))
-            (%header-alist request-headers))))
-
 (defun %accept-encoding-header (spec)
   (cond ((null spec) nil)
         ((member spec '(:default t) :test #'eq)
