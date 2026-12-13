@@ -1,9 +1,9 @@
 (defsystem "http-backend-async"
-  :version "0.5.2"
+  :version "0.5.3"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "http-protocol" "0.5.0")
+  :depends-on ((:version "http-protocol" "0.6.0")
                (:version "event-protocol" "0.4.0")
                "ws-protocol"
                (:version "http-encoding-chipz" "0.1.2")
@@ -77,6 +77,7 @@
                (:file "proxy-redirect-test")
                (:file "socks-test")
                (:file "backend-test")
+               (:file "user-agent-test")
                (:file "redirect-hop-test")
                (:file "poll-error-test")
                (:file "timeout-test")
