@@ -281,6 +281,7 @@
                (eb-cb (or error-callback
                           (lambda (c) (warn "ws connect-async error: ~A" c))))
                (verify (ws-client-verify client))
+               (tls-context (%carried-tls-context)) ; the caller's, from a blocking CONNECT (#123)
                (conn nil)
                (sock nil)
                (fd nil)
@@ -529,7 +530,8 @@
                  (set-socket-nonblocking sock t)
                  (setf tls (make-tls-session fd host
                                              :verify verify
-                                             :alpn-protocols '("h2"))
+                                             :alpn-protocols '("h2")
+                                             :context tls-context)
                        phase :tls-hs)
                  (arm-io :write)
                  (next-tick (lambda () (on-io :ok))))

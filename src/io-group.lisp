@@ -73,9 +73,12 @@
    A value read later, from an I/O callback, is the I/O thread's global one.")
 
 (defun %capture-specials ()
+  "+IO-CAPTURED-SPECIALS+ and the caller's cl+ssl global context (as
+   *CARRIED-TLS-CONTEXT*, #123) → (values symbols values) for PROGV."
   (loop for s in +io-captured-specials+
         when (boundp s) collect s into syms and collect (symbol-value s) into vals
-        finally (return (values syms vals))))
+        finally (return (values (cons '*carried-tls-context* syms)
+                                (cons (%caller-tls-context) vals)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Group and worker

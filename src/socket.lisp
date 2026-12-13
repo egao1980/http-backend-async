@@ -73,20 +73,29 @@ CCL), so look the package up first."
 (defun %impl-socket (usock)
   (usocket:socket usock))
 
+(defvar *socket-fd-readers*
+  '((:sb-bsd-sockets "SOCKET-FILE-DESCRIPTOR") ; SBCL, ECL
+    (:ccl "SOCKET-DEVICE")
+    (:openmcl-socket "SOCKET-OS-FD")
+    (:comm "GET-FD-FROM-SOCKET"))         ; LispWorks
+  "(package function-name) of each socket → OS descriptor reader SOCKET-FD
+   tries, in order. ABCL has none (#65).")
+
+(defun socket-fd-supported-p ()
+  "True when this Lisp has a socket → OS descriptor reader, so
+   http-backend-async can run here (not on ABCL, #65)."
+  (and (some (lambda (reader) (apply #'%soft reader)) *socket-fd-readers*) t))
+
 (defun socket-fd (usock)
   "OS descriptor for event-protocol:register-io."
   (let ((impl (%impl-socket usock)))
-    (or
-     (let ((fn (%soft :sb-bsd-sockets "SOCKET-FILE-DESCRIPTOR")))
-       (when fn (ignore-errors (funcall fn impl))))
-     (let ((fn (%soft :ccl "SOCKET-DEVICE")))
-       (when fn (ignore-errors (funcall fn impl))))
-     (let ((fn (%soft :openmcl-socket "SOCKET-OS-FD")))
-       (when fn (ignore-errors (funcall fn impl))))
-     (let ((fn (%soft :comm "GET-FD-FROM-SOCKET")))
-       (when fn (ignore-errors (funcall fn impl))))
-     (error 'http-connection-error
-            :message "cannot extract socket fd for register-io on this Lisp"))))
+    (or (loop for (package name) in *socket-fd-readers*
+              for fn = (%soft package name)
+                thereis (and fn (ignore-errors (funcall fn impl))))
+        (if (socket-fd-supported-p)
+            (error 'http-connection-error
+                   :message "cannot extract socket fd for register-io")
+            (error 'unsupported-implementation)))))
 
 (defun set-socket-nonblocking (usock nonblocking)
   "Best-effort nonblocking mode for register-io I/O. SBCL through

@@ -190,3 +190,44 @@
     (ok (string= "" (client-pool-tag plain)))
     (ok (plusp (length (client-pool-tag pinned))))
     (ok (string= (client-pool-tag pinned) (client-pool-tag pinned)))))
+
+;;; #123: a blocking SEND runs on the client's I/O thread (since 0.3.0). The
+;;; cl+ssl global context the caller bound with WITH-GLOBAL-CONTEXT still
+;;; applies: it travels with the request.
+
+(defun %blocking-get (hb client url)
+  "Blocking GET of URL on CLIENT → response or condition."
+  (handler-case (send hb client (make-http-request :method :get :url url))
+    (error (e) e)))
+
+(deftest blocking-send-carries-the-callers-tls-context
+  (testing "origin: the caller's context trusts its CA"
+    (let ((ctx (%context)))
+      (unwind-protect
+           (let ((res (with-no-bound-loop (hb)
+                        (let ((client (make-http-client
+                                       hb :verify t :pool nil :retry nil :timeout 10
+                                       :defaults (list :connect-to '(("dns.test" "127.0.0.1"))))))
+                          (unwind-protect
+                               (%call-with-tls-origin
+                                (lambda (port)
+                                  (cl+ssl:with-global-context (ctx)
+                                    (%blocking-get hb client
+                                                   (format nil "https://dns.test:~D/" port)))))
+                            (close-async-client client))))))
+             (ok (%ok-response-p res) (format nil "own CA via WITH-GLOBAL-CONTEXT (got ~A)" res)))
+        (cl+ssl:ssl-ctx-free ctx))))
+  (testing "https:// proxy: both hops verified with the caller's context"
+    (dolist (url '("http://origin.test/path" "https://origin.test/path"))
+      (multiple-value-bind (port thread record listener) (%start-tls-proxy)
+        (let* ((res (with-no-bound-loop (hb)
+                      (let ((client (make-http-client
+                                     hb :proxy (format nil "https://user:secret@127.0.0.1:~D" port)
+                                     :verify t :retry nil :timeout 10)))
+                        (unwind-protect
+                             (%call-trusting-test-ca
+                              (lambda () (%blocking-get hb client url)))
+                          (close-async-client client)))))
+               (record (%finish-tls-proxy thread record listener)))
+          (ok (%ok-response-p res) (format nil "~A (got ~A)" url res))
+          (ok (null (%pr-error record)) (format nil "fixture: ~A" (%pr-error record))))))))
