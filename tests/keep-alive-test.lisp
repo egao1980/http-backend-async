@@ -132,23 +132,50 @@
               (format nil "two requests (served ~D)" *fixture-request-count*))
           (pool-clear pool))))))
 
+(defclass %watched-pool (lru-connection-pool)
+  ((released :initform nil :accessor %watched-released)
+   (discarded :initform nil :accessor %watched-discarded))
+  (:documentation "An LRU pool that remembers the connections released to it
+   and discarded from it, newest first."))
+
+(defmethod http-protocol:pool-release :before ((pool %watched-pool) key connection
+                                               &key on-evict)
+  (declare (ignore key on-evict))
+  (push connection (%watched-released pool)))
+
+(defmethod http-protocol:pool-discard :before ((pool %watched-pool) connection)
+  (push connection (%watched-discarded pool)))
+
 (deftest keep-alive-timeout-retires-idle-connection
-  "Keep-Alive: timeout=1 → after 0.6 s idle the pooled socket is not reused."
+  "Keep-Alive: timeout=1: the pooled connection keeps the server's timeout
+   and, idle past its reuse limit, is retired before the next request, which
+   goes out on a new connection. The test moves the idle clock instead of
+   sleeping against the limit (#99): it checks retirement, not timer edges."
   (let ((http-protocol:*default-connection-pool* nil))
     (with-http-fixture ((%lmstudio-models-handler 1) :keep-alive t)
       (with-async-test (eb el hb)
-        (let* ((pool (make-lru-connection-pool :max-size 4))
+        (let* ((pool (make-instance '%watched-pool :max-size 4))
                (client (make-http-client hb :pool pool)))
           (ok (= 200 (response-status
                       (%await-promise
                        (get-async (fixture-url "/v1/models") :client client)
                        eb el))))
-          (sleep 0.6)
-          (ok (= 200 (response-status
-                      (%await-promise
-                       (get-async (fixture-url "/v1/models") :client client)
-                       eb el))))
-          ;; 1: the idle socket was reused anyway; 3: an extra dial (#99)
+          (let ((conn (first (%watched-released pool))))
+            (ok (typep conn 'http-backend-async::async-pooled-connection)
+                "the first connection was pooled")
+            (ok (eql 1 (http-backend-async::async-conn-idle-timeout conn))
+                "it carries the server's Keep-Alive timeout")
+            ;; Idle 2 s: past the 1/2 s reuse limit of timeout=1.
+            (decf (http-backend-async::async-conn-idle-since conn)
+                  (* 2 internal-time-units-per-second))
+            (ok (= 200 (response-status
+                        (%await-promise
+                         (get-async (fixture-url "/v1/models") :client client)
+                         eb el))))
+            (ok (member conn (%watched-discarded pool))
+                "the expired connection was retired")
+            (ok (not (eq conn (first (%watched-released pool))))
+                "the second request went out on another connection"))
           (ok (= 2 *fixture-accept-count*)
               (format nil "two connections (accepted ~D, served ~D requests, closed ~D)"
                       *fixture-accept-count* *fixture-request-count*
