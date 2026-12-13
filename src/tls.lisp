@@ -1,9 +1,9 @@
 (in-package #:http-backend-async)
 
-;;; Async TLS via cl+ssl, loaded through cl-stack-ssl (its OpenSSL).
-;;; Socket-BIO on a nonblocking FD; SSL_connect / SSL_read / SSL_write driven
-;;; by event-protocol:register-io (WANT_READ / WANT_WRITE). Quicklisp cl+ssl
-;;; has no MemoryBIO — FD BIO + WANT_* is the asyncio-equivalent path.
+;;; Async TLS on cl-stack-ssl's client handshake surface (its OpenSSL; no
+;;; cl+ssl internals, #131). Socket BIO on a nonblocking FD, or two memory
+;;; BIOs inside an https proxy tunnel; SSL_connect / SSL_read / SSL_write
+;;; driven by event-protocol:register-io (WANT_READ / WANT_WRITE).
 
 (defun ensure-tls ()
   "TLS is ready: cl-stack-ssl, and through it cl+ssl, load with this system.
@@ -16,13 +16,13 @@
         (t verify)))
 
 (defstruct (tls-session (:constructor %make-tls-session))
-  stream    ; cl+ssl::ssl-stream wrapping integer FD (socket BIO)
-  handle    ; SSL*
+  handle    ; SSL* (cl-stack-ssl's client handshake surface)
   host
   verify
   (alpn nil) ; negotiated ALPN protocol string or NIL
   (peer-check nil) ; function (der host) run after verification, or NIL
   (handshake-done-p nil :type boolean)
+  (io nil)  ; shareable octets SSL_read / SSL_write go through
   ;; Tunneled session (TLS inside TLS: an https origin through an https://
   ;; proxy, #53). The SSL* reads and writes two memory BIOs; TRANSPORT, the
   ;; TLS session to the proxy, carries their ciphertext. NIL: socket BIO.
@@ -32,25 +32,46 @@
   (out nil)           ; ciphertext drained from WBIO, not yet through TRANSPORT
   (out-pos 0 :type fixnum)
   (written nil)       ; SSL_write count whose ciphertext still waits in OUT
-  (scratch nil)       ; cl+ssl buffer for BIO_read / BIO_write
+  (scratch nil)       ; shareable octets for BIO_read / BIO_write
   ;; T once a read met the end of the connection without a TLS close_notify
   ;; alert (a "ragged" EOF, #94): the peer, or anyone on the path, closed
   ;; TCP. A clean close_notify leaves it NIL.
   (ragged-eof-p nil :type boolean))
 
-(defun %set-alpn-protos (handle protocols)
-  "Offer ALPN PROTOCOLS on SSL* HANDLE (cl+ssl wire format)."
-  (when protocols
-    (cffi:with-foreign-string ((string len)
-                               (cl+ssl::make-alpn-proto-string protocols))
-      (cl+ssl::ssl-set-alpn-protos handle string (1- len)))))
+(defconstant +tls-buffer-size+ 16384
+  "Octets of a session's SSL_read / SSL_write and BIO buffers: one TLS record.")
+
+(defun %tls-buffer ()
+  (cffi:make-shareable-byte-vector +tls-buffer-size+))
+
+(defun %new-ssl (context host alpn-protocols)
+  "A client SSL* on CONTEXT (default cl+ssl's global one) with SNI HOST and
+   ALPN-PROTOCOLS offered. A retried SSL_write may pass a buffer the GC
+   moved."
+  (cl+ssl:ensure-initialized)
+  (let ((handle (handler-case
+                    (cl-stack-ssl:ssl-new (or context (cl-stack-ssl:current-global-context)))
+                  (cl-stack-ssl:ssl-io-error (e)
+                    (error 'http-tls-error :message (format nil "SSL_new failed: ~A" e))))))
+    (handler-case
+        (progn
+          (when host
+            (cl-stack-ssl:ssl-set-hostname handle host))
+          (when alpn-protocols
+            (cl-stack-ssl:ssl-set-alpn-protocols handle alpn-protocols))
+          (cl-stack-ssl:ssl-set-mode handle cl-stack-ssl:+ssl-mode-accept-moving-write-buffer+)
+          handle)
+      (error (e)
+        (ignore-errors (cl-stack-ssl:ssl-free handle))
+        (error 'http-tls-error
+               :message (format nil "TLS setup failed for ~A: ~A" host e))))))
 
 (defun tls-selected-alpn (session)
   "ALPN protocol selected after handshake, or NIL."
   (or (tls-session-alpn session)
-      (when (and session (tls-session-stream session))
+      (when (and session (tls-session-handle session))
         (ignore-errors
-          (cl+ssl:get-selected-alpn-protocol (tls-session-stream session))))))
+          (cl-stack-ssl:ssl-selected-alpn-protocol (tls-session-handle session))))))
 
 ;;; #123: a blocking SEND runs on the client's I/O thread, which does not see
 ;;; the caller's dynamic binding of cl+ssl's global context
@@ -72,7 +93,7 @@
     (and ctx (not (eq ctx (%caller-tls-context))) ctx)))
 
 (defun make-tls-session (fd host &key (verify t) (alpn-protocols '("h2" "http/1.1"))
-                                     context peer-check)
+                                   context peer-check)
   "Create SSL* + socket BIO on nonblocking FD. Does not run handshake.
 
    ALPN-PROTOCOLS — list of protocol names offered (RFC 7301), default prefer h2.
@@ -80,53 +101,31 @@
    certificate), default cl+ssl's global one. PEER-CHECK — function of the
    server certificate's DER octets and HOST, called after verification."
   (ensure-tls)
-  (cl+ssl:ensure-initialized)
-  (let* ((verify* (%verify-arg verify))
-         (stream (make-instance 'cl+ssl::ssl-stream :socket fd))
-         (handle (cl+ssl::ssl-new (or context (cl-stack-ssl:current-global-context)))))
-    (when (cffi:null-pointer-p handle)
-      (error 'http-tls-error :message "SSL_new failed"))
+  (let ((handle (%new-ssl context host alpn-protocols)))
     (handler-case
         (progn
-          (when host
-            (cffi:with-foreign-string (chostname host)
-              (cl+ssl::ssl-set-tlsext-host-name handle chostname)))
-          (%set-alpn-protos handle alpn-protocols)
-          (cl+ssl::install-handle-and-bio stream handle fd t)
-          (cl+ssl::ssl-set-connect-state handle)
-          (%make-tls-session :stream stream
-                             :handle handle
+          (cl-stack-ssl:ssl-set-fd handle fd)
+          (cl-stack-ssl:ssl-set-connect-state handle)
+          (%make-tls-session :handle handle
                              :host host
-                             :verify verify*
-                             :peer-check peer-check))
+                             :verify (%verify-arg verify)
+                             :peer-check peer-check
+                             :io (%tls-buffer)))
       (error (e)
-        (ignore-errors (cl+ssl::ssl-free handle))
-        (setf (cl+ssl::ssl-stream-handle stream) nil)
+        (ignore-errors (cl-stack-ssl:ssl-free handle))
         (error 'http-tls-error
                :message (format nil "TLS setup failed for ~A: ~A" host e))))))
 
 (defun tls-peer-certificate-der (session)
   "DER octets of the certificate the peer of SESSION sent, or NIL."
-  (let ((x509 (cl+ssl:ssl-stream-x509-certificate (tls-session-stream session))))
-    (unless (or (null x509) (cffi:null-pointer-p x509))
-      (unwind-protect
-           (let ((len (cffi:foreign-funcall "i2d_X509" :pointer x509 :pointer (cffi:null-pointer) :int)))
-             (when (plusp len)
-               (cffi:with-foreign-objects ((buf :uint8 len) (pp :pointer))
-                 (setf (cffi:mem-ref pp :pointer) buf)
-                 (cffi:foreign-funcall "i2d_X509" :pointer x509 :pointer pp :int)
-                 (let ((der (make-array len :element-type '(unsigned-byte 8))))
-                   (dotimes (i len der)
-                     (setf (aref der i) (cffi:mem-aref buf :uint8 i)))))))
-        (cffi:foreign-funcall "X509_free" :pointer x509 :void)))))
+  (values (cl-stack-ssl:ssl-peer-certificate (tls-session-handle session))))
 
 (defun %new-memory-bio ()
   "A fresh memory BIO (BIO_s_mem). Empty, a read returns -1 with the retry
    flag set: the SSL* sees WANT_READ, not EOF."
-  (let ((bio (cl+ssl::bio-new (cffi:foreign-funcall "BIO_s_mem" :pointer))))
-    (when (cffi:null-pointer-p bio)
-      (error 'http-tls-error :message "BIO_new(BIO_s_mem) failed"))
-    bio))
+  (handler-case (cl-stack-ssl:make-memory-bio)
+    (cl-stack-ssl:ssl-io-error (e)
+      (error 'http-tls-error :message (format nil "BIO_new(BIO_s_mem) failed: ~A" e)))))
 
 (defun make-tunneled-tls-session (transport host &key (verify t) (alpn-protocols '("h2" "http/1.1")) context peer-check)
   "TLS to HOST inside TRANSPORT, an established TLS-SESSION: an https origin
@@ -140,37 +139,26 @@
    The session's :WANT-READ / :WANT-WRITE are those of TRANSPORT's socket;
    TLS-CLOSE closes TRANSPORT too."
   (check-type transport tls-session)
-  (cl+ssl:ensure-initialized)
-  (let* ((verify* (%verify-arg verify))
-         (stream (make-instance 'cl+ssl::ssl-stream :socket nil))
-         (handle (cl+ssl::ssl-new (or context (cl-stack-ssl:current-global-context)))))
-    (when (cffi:null-pointer-p handle)
-      (error 'http-tls-error :message "SSL_new failed"))
+  (let ((handle (%new-ssl context host alpn-protocols)))
     (handler-case
         (let ((rbio (%new-memory-bio))
               (wbio (%new-memory-bio)))
           ;; The SSL* owns both BIOs from here: SSL_free frees them.
-          (cl+ssl::ssl-set-bio handle rbio wbio)
-          (when host
-            (cffi:with-foreign-string (chostname host)
-              (cl+ssl::ssl-set-tlsext-host-name handle chostname)))
-          (%set-alpn-protos handle alpn-protocols)
-          (setf (cl+ssl::ssl-stream-handle stream) handle)
-          (cl+ssl::ssl-set-connect-state handle)
-          (%make-tls-session :stream stream
-                             :handle handle
+          (cl-stack-ssl:ssl-set-bio handle rbio wbio)
+          (cl-stack-ssl:ssl-set-connect-state handle)
+          (%make-tls-session :handle handle
                              :host host
-                             :verify verify*
+                             :verify (%verify-arg verify)
                              :peer-check peer-check
+                             :io (%tls-buffer)
                              :transport transport
                              :rbio rbio
                              :wbio wbio
                              :out (make-array 0 :element-type '(unsigned-byte 8)
                                                 :adjustable t :fill-pointer 0)
-                             :scratch (cl+ssl::make-buffer 16384)))
+                             :scratch (%tls-buffer)))
       (error (e)
-        (ignore-errors (cl+ssl::ssl-free handle))
-        (setf (cl+ssl::ssl-stream-handle stream) nil)
+        (ignore-errors (cl-stack-ssl:ssl-free handle))
         (error 'http-tls-error
                :message (format nil "TLS setup failed for ~A (tunnel): ~A" host e))))))
 
@@ -180,9 +168,7 @@
         (out (tls-session-out session))
         (wbio (tls-session-wbio session)))
     (loop
-      (let ((n (cl+ssl::with-pointer-to-vector-data (ptr scratch)
-                 (cffi:foreign-funcall "BIO_read" :pointer wbio :pointer ptr
-                                                  :int (length scratch) :int))))
+      (let ((n (cl-stack-ssl:bio-read wbio scratch)))
         (unless (plusp n)
           (return))
         (let* ((start (fill-pointer out))
@@ -225,10 +211,7 @@
        ((null n) (or want :want-read))
        ((zerop n) :eof)
        (t
-        (let ((written (cl+ssl::with-pointer-to-vector-data (ptr scratch)
-                         (cffi:foreign-funcall "BIO_write"
-                                               :pointer (tls-session-rbio session)
-                                               :pointer ptr :int n :int))))
+        (let ((written (cl-stack-ssl:bio-write (tls-session-rbio session) scratch :end n)))
           (unless (eql written n)
             (error 'http-tls-error
                    :message (format nil "BIO_write took ~A of ~A octets" written n))))
@@ -240,7 +223,25 @@
   (setf (tls-session-ragged-eof-p session) t)
   (values :eof 0))
 
-(defun %tunnel-step (session func args)
+(defun %ssl-call (handle op buffer n)
+  "The SSL_* call OP (:CONNECT, :READ or :WRITE N octets of BUFFER) on HANDLE.
+   cl-stack-ssl clears the thread's error queue first, as SSL_get_error
+   needs."
+  (ecase op
+    (:connect (cl-stack-ssl:ssl-connect handle))
+    (:read (cl-stack-ssl:ssl-read handle buffer :end n))
+    (:write (cl-stack-ssl:ssl-write handle buffer :end n))))
+
+(defun %ssl-fail (handle op err ret &optional (where ""))
+  "Signal HTTP-TLS-ERROR for a failed OP: the OpenSSL error queue in words."
+  (handler-case
+      (cl-stack-ssl:signal-ssl-io-error
+       handle ret :code err
+       :operation (ecase op (:connect "SSL_connect") (:read "SSL_read") (:write "SSL_write")))
+    (cl-stack-ssl:ssl-io-error (e)
+      (error 'http-tls-error :message (format nil "TLS error~A: ~A" where e)))))
+
+(defun %tunnel-step (session op buffer n)
   "%SSL-STEP for a tunneled SESSION. Ciphertext the SSL* writes goes out
    through the transport; ciphertext it waits for comes in from it.
    → (:ok n) | (:want-read n) | (:want-write n) | (:eof 0), the wants being
@@ -251,43 +252,35 @@
       (when want
         (return-from %tunnel-step (values want -1))))
     (loop
-      (let ((ret (progn
-                   ;; as in %SSL-STEP: SSL_get_error needs an empty queue before the call
-                   (cffi:foreign-funcall "ERR_clear_error" :void)
-                   (apply func handle args))))
+      (let ((ret (%ssl-call handle op buffer n)))
         (when (plusp ret)
           ;; Best effort: what stays in OUT goes before the next call.
           (%tunnel-flush session)
           (return (values :ok ret)))
-        (let ((err (cl+ssl::ssl-get-error handle ret)))
+        (let ((err (cl-stack-ssl:ssl-get-error handle ret)))
           (cond
-           ((or (eql err cl+ssl::+ssl-error-want-read+)
-                (eql err cl+ssl::+ssl-error-want-write+))
-            ;; Our flight (ClientHello, Finished) must reach the peer before
-            ;; it can answer.
-            (let ((want (%tunnel-flush session)))
-              (when want
-                (return (values want ret))))
-            (when (eql err cl+ssl::+ssl-error-want-read+)
-              (let ((status (%tunnel-fill session)))
-                (case status
-                  (:ok nil)
-                  ;; the transport ended under us: no close_notify came
-                  (:eof (return (%ragged-eof session)))
-                  (t (return (values status ret)))))))
-           ((eql err cl+ssl::+ssl-error-zero-return+)
-            (return (values :eof 0)))
-           ((and (eql err cl+ssl::+ssl-error-syscall+) (zerop ret))
-            (return (%ragged-eof session)))
-           ((eql err cl+ssl::+ssl-error-syscall+)
-            (error 'tls-connection-error
-                   :message (format nil "SSL syscall error ret=~A (tunnel)" ret)))
-           (t
-            (handler-case
-                (cl+ssl::ssl-signal-error handle func err ret)
-              (error (e)
-                (error 'http-tls-error
-                       :message (format nil "TLS error: ~A" e)))))))))))
+            ((or (eql err cl-stack-ssl:+ssl-error-want-read+)
+                 (eql err cl-stack-ssl:+ssl-error-want-write+))
+             ;; Our flight (ClientHello, Finished) must reach the peer before
+             ;; it can answer.
+             (let ((want (%tunnel-flush session)))
+               (when want
+                 (return (values want ret))))
+             (when (eql err cl-stack-ssl:+ssl-error-want-read+)
+               (let ((status (%tunnel-fill session)))
+                 (case status
+                   (:ok nil)
+                   ;; the transport ended under us: no close_notify came
+                   (:eof (return (%ragged-eof session)))
+                   (t (return (values status ret)))))))
+            ((eql err cl-stack-ssl:+ssl-error-zero-return+)
+             (return (values :eof 0)))
+            ((and (eql err cl-stack-ssl:+ssl-error-syscall+) (zerop ret))
+             (return (%ragged-eof session)))
+            ((eql err cl-stack-ssl:+ssl-error-syscall+)
+             (error 'tls-connection-error
+                    :message (format nil "SSL syscall error ret=~A (tunnel)" ret)))
+            (t (%ssl-fail handle op err ret " (tunnel)"))))))))
 
 (define-condition tls-connection-error (http-tls-error http-connection-error) ()
   (:documentation "SSL_ERROR_SYSCALL with ret -1: the socket under the TLS session
@@ -309,8 +302,9 @@
       (cffi:foreign-funcall "ERR_clear_error" :void)
       t)))
 
-(defun %ssl-step (session func &rest args)
-  "One nonblocking SSL_* call → (:ok n) | (:want-read n) | (:want-write n) | (:eof 0).
+(defun %ssl-step (session op &optional buffer n)
+  "One nonblocking SSL_* call, OP as for %SSL-CALL
+   → (:ok n) | (:want-read n) | (:want-write n) | (:eof 0).
 
    An SSL_read that meets a TCP close without close_notify (OpenSSL 3:
    SSL_R_UNEXPECTED_EOF_WHILE_READING; 1.1: SSL_ERROR_SYSCALL, ret 0) is EOF,
@@ -320,55 +314,62 @@
    close-delimited body (#89) has no other end to check: the session keeps
    TLS-SESSION-RAGGED-EOF-P, and a client made with :STRICT-TLS-EOF T fails
    such a body with TLS-RAGGED-EOF-ERROR (#94). SSL_ERROR_ZERO_RETURN, a
-   clean close_notify, leaves the flag NIL.
-
-   The thread's OpenSSL error queue is cleared before the call, as
-   SSL_get_error requires: a stale entry must not decide this result."
+   clean close_notify, leaves the flag NIL."
   (when (tls-session-transport session)
-    (return-from %ssl-step (%tunnel-step session func args)))
-  (let* ((stream (tls-session-stream session))
-         (handle (tls-session-handle session))
-         (ret (let ((cl+ssl::*bio-socket* (cl+ssl::ssl-stream-socket stream)))
-                (cffi:foreign-funcall "ERR_clear_error" :void)
-                (apply func handle args))))
+    (return-from %ssl-step (%tunnel-step session op buffer n)))
+  (let* ((handle (tls-session-handle session))
+         (ret (%ssl-call handle op buffer n)))
     (cond
       ((plusp ret) (values :ok ret))
       (t
-       (let ((err (cl+ssl::ssl-get-error handle ret)))
+       (let ((err (cl-stack-ssl:ssl-get-error handle ret)))
          (case err
-           (#.cl+ssl::+ssl-error-want-read+ (values :want-read ret))
-           (#.cl+ssl::+ssl-error-want-write+ (values :want-write ret))
-           (#.cl+ssl::+ssl-error-zero-return+ (values :eof 0))
-           (#.cl+ssl::+ssl-error-syscall+
+           (#.cl-stack-ssl:+ssl-error-want-read+ (values :want-read ret))
+           (#.cl-stack-ssl:+ssl-error-want-write+ (values :want-write ret))
+           (#.cl-stack-ssl:+ssl-error-zero-return+ (values :eof 0))
+           (#.cl-stack-ssl:+ssl-error-syscall+
             (if (zerop ret)
                 (%ragged-eof session)
                 (error 'tls-connection-error
                        :message (format nil "SSL syscall error ret=~A" ret))))
            (t
-            (if (and (eql err cl+ssl::+ssl-error-ssl+)
-                     (eq func #'cl+ssl::ssl-read)
+            (if (and (eql err cl-stack-ssl:+ssl-error-ssl+)
+                     (eq op :read)
                      (%ssl-unexpected-eof-p))
                 (%ragged-eof session)
-                (handler-case
-                    (cl+ssl::ssl-signal-error handle func err ret)
-                  (error (e)
-                    (error 'http-tls-error
-                           :message (format nil "TLS error: ~A" e))))))))))))
+                (%ssl-fail handle op err ret)))))))))
+
+(defun %signal-if-verify-failed (session condition)
+  "CONDITION, an HTTP-TLS-ERROR from SSL_connect: when the SSL* refused the
+   peer's certificate (a context with SSL_VERIFY_PEER fails the handshake
+   itself), signal TLS-VERIFY-ERROR instead, as a verify after the handshake
+   does. Direct and tunneled sessions alike (#130)."
+  (unless (or (typep condition 'tls-verify-error)
+              (typep condition 'tls-connection-error))
+    (let ((code (cl-stack-ssl:ssl-verify-result (tls-session-handle session))))
+      (unless (zerop code)
+        (error 'tls-verify-error
+               :host (tls-session-host session)
+               :message (format nil "TLS verify failed for ~A: ~A (X509 error ~D)"
+                                (tls-session-host session)
+                                (cl-stack-ssl:verify-error-string code)
+                                code))))))
 
 (defun tls-handshake-step (session)
   "Advance SSL_connect. Returns :done | :want-read | :want-write."
   (when (tls-session-handshake-done-p session)
     (return-from tls-handshake-step :done))
   (multiple-value-bind (status ret)
-      (%ssl-step session #'cl+ssl::ssl-connect)
+      (handler-bind ((http-tls-error
+                       (lambda (e) (%signal-if-verify-failed session e))))
+        (%ssl-step session :connect))
     (declare (ignore ret))
     (ecase status
       (:ok
        (handler-case
-           (cl+ssl::maybe-verify-client-stream
-            (tls-session-stream session)
-            (tls-session-verify session)
-            (tls-session-host session))
+           (cl-stack-ssl:ssl-verify-peer (tls-session-handle session)
+                                         (tls-session-host session)
+                                         :mode (tls-session-verify session))
          (error (e)
            (error 'tls-verify-error
                   :host (tls-session-host session)
@@ -384,7 +385,7 @@
        (setf (tls-session-handshake-done-p session) t
              (tls-session-alpn session)
              (ignore-errors
-               (cl+ssl:get-selected-alpn-protocol (tls-session-stream session))))
+               (cl-stack-ssl:ssl-selected-alpn-protocol (tls-session-handle session))))
        :done)
       ((:want-read :want-write) status)
       (:eof
@@ -406,39 +407,35 @@
         (when want
           (return-from tls-write-octets (values nil want))))
       (return-from tls-write-octets (shiftf (tls-session-written session) nil)))
-    (let* ((stream (tls-session-stream session))
-           (ssl-buf (cl+ssl::ssl-stream-output-buffer stream))
-           (n (min len (length ssl-buf))))
-      (replace ssl-buf octets :start2 start :end2 (+ start n))
-      (cl+ssl::with-pointer-to-vector-data (ptr ssl-buf)
-        (multiple-value-bind (status ret)
-            (%ssl-step session #'cl+ssl::ssl-write ptr n)
-          (ecase status
-            (:ok
-             (let ((want (and tunnel (%tunnel-flush session))))
-               (cond
-                (want
-                 (setf (tls-session-written session) ret)
-                 (values nil want))
-                (t ret))))
-            ((:want-read :want-write) (values nil status))
-            (:eof
-             (error 'http-tls-error :message "TLS write EOF"))))))))
+    (let* ((io (tls-session-io session))
+           (n (min len (length io))))
+      (replace io octets :start2 start :end2 (+ start n))
+      (multiple-value-bind (status ret)
+          (%ssl-step session :write io n)
+        (ecase status
+          (:ok
+           (let ((want (and tunnel (%tunnel-flush session))))
+             (cond
+               (want
+                (setf (tls-session-written session) ret)
+                (values nil want))
+               (t ret))))
+          ((:want-read :want-write) (values nil status))
+          (:eof
+           (error 'http-tls-error :message "TLS write EOF")))))))
 
 (defun tls-read-octets (session buffer)
   "SSL_read into BUFFER. Returns count, 0 on EOF, or (values NIL :want-*)."
-  (let* ((stream (tls-session-stream session))
-         (ssl-buf (cl+ssl::ssl-stream-input-buffer stream))
-         (n (min (length buffer) (length ssl-buf))))
-    (cl+ssl::with-pointer-to-vector-data (ptr ssl-buf)
-      (multiple-value-bind (status ret)
-          (%ssl-step session #'cl+ssl::ssl-read ptr n)
-        (ecase status
-          (:ok
-           (replace buffer ssl-buf :end1 ret)
-           ret)
-          ((:want-read :want-write) (values nil status))
-          (:eof 0))))))
+  (let* ((io (tls-session-io session))
+         (n (min (length buffer) (length io))))
+    (multiple-value-bind (status ret)
+        (%ssl-step session :read io n)
+      (ecase status
+        (:ok
+         (replace buffer io :end1 ret)
+         ret)
+        ((:want-read :want-write) (values nil status))
+        (:eof 0)))))
 
 (defun tls-pending-p (session)
   "True when OpenSSL holds decrypted bytes SSL_read has not returned yet. The
@@ -449,17 +446,13 @@
    moves it on (OUT goes out first)."
   (let ((handle (and session (tls-session-handle session))))
     (and handle
-         (or (plusp (cffi:foreign-funcall "SSL_pending" :pointer handle :int))
+         (or (plusp (cl-stack-ssl:ssl-pending handle))
              (let ((transport (tls-session-transport session)))
                (and transport
                     (or (< (tls-session-out-pos session)
                            (fill-pointer (tls-session-out session)))
-                        (plusp (cffi:foreign-funcall "BIO_ctrl_pending"
-                                                     :pointer (tls-session-rbio session)
-                                                     :size))
-                        (plusp (cffi:foreign-funcall "BIO_ctrl_pending"
-                                                     :pointer (tls-session-wbio session)
-                                                     :size))
+                        (plusp (cl-stack-ssl:bio-pending (tls-session-rbio session)))
+                        (plusp (cl-stack-ssl:bio-pending (tls-session-wbio session)))
                         (tls-pending-p transport)))))
          t)))
 
@@ -468,15 +461,13 @@
    session frees its memory BIOs (the SSL* owns them) and closes its
    transport session too."
   (when session
-    (let ((stream (tls-session-stream session))
-          (handle (tls-session-handle session)))
-      (when (and handle stream (cl+ssl::ssl-stream-handle stream))
+    (let ((handle (tls-session-handle session)))
+      (when handle
         ;; abort: skip SSL_shutdown (would block / need WANT_* pumping)
-        (ignore-errors (cl+ssl::ssl-free handle))
-        (setf (cl+ssl::ssl-stream-handle stream) nil
-              (tls-session-handle session) nil
+        (setf (tls-session-handle session) nil
               (tls-session-rbio session) nil
-              (tls-session-wbio session) nil)))
+              (tls-session-wbio session) nil)
+        (ignore-errors (cl-stack-ssl:ssl-free handle))))
     (let ((transport (tls-session-transport session)))
       (when transport
         (setf (tls-session-transport session) nil)

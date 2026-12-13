@@ -94,6 +94,17 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.6.2
+
+- An image that made a blocking request saves again (`save-lisp-and-die`,
+  `uiop:dump-image`): `shutdown-io-groups` runs before the save, and the
+  saved image starts a new shared group on its first request (#114).
+- An origin certificate refused inside an `https://` proxy tunnel signals
+  `tls-verify-error`, as on a direct origin (#130). So does any handshake a
+  context with `SSL_VERIFY_PEER` ends on a bad certificate.
+- TLS goes through cl-stack-ssl's client handshake surface: no `cl+ssl::`
+  internals left (#131, cl-stack-ssl 3.5.9.15).
+
 ## Fixes in 0.6.1
 
 - An `https://` origin through an `https://` proxy gets the client's
@@ -203,7 +214,10 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   `close-async-client`. Every other client (the default `:shared`, and the
   client `http:request` makes per call) uses the process-wide group of the
   event backend class `*event-backend-maker*` returns. `shutdown-io-groups`
-  stops them all; it runs at process exit (SBCL, CCL).
+  stops them all; it runs at process exit and before the image is saved
+  (SBCL, CCL; `uiop:dump-image` elsewhere). A saved image starts a new
+  shared group with its first blocking request; a client's own group stays
+  closed (0.6.2).
 - Connections are pinned to the loop that dialed them: the pool key carries
   the loop (`loop-pool-key`), so a connection is never driven by two loops.
   Keep-alive connections and HTTP/2 streams are reused across calls and

@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.6.1"
+  :version "0.6.2"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -18,7 +18,7 @@
                "usocket"
                ;; not cl+ssl directly: cl-stack-ssl points cl+ssl at its own
                ;; OpenSSL before cl+ssl loads (a bare cl+ssl took Homebrew's)
-               (:version "cl-stack-ssl" "3.5.9.14")
+               (:version "cl-stack-ssl" "3.5.9.15")
                ;; address literals (#109)
                (:version "ip-protocol" "0.1.1"))
   :properties
@@ -61,7 +61,10 @@
                ;; the optional HTTP/2 and RFC 8441 code under test: loaded
                ;; here, so ENSURE-HTTP2 / ENSURE-FAST-WEBSOCKET find them
                ;; loaded and do not call ASDF inside the test-op
-               "http2/client" "fast-websocket")
+               "http2/client" "fast-websocket"
+               ;; image-dump-test: child Lisps
+               "process-protocol"
+               "process-backend-uiop")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -96,6 +99,7 @@
                (:file "soft-load-test")
                (:file "websocket-test")
                (:file "tls-options-test")
+               (:file "image-dump-test")
                (:file "live-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
