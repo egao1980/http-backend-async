@@ -323,39 +323,53 @@
           *fixture-thread*
           (bt:make-thread
            (lambda ()
-             (loop
-               (when (null *fixture-socket*) (return))
-               (handler-case
-                   (let ((client (usocket:socket-accept server
-                                                        :element-type '(unsigned-byte 8))))
-                     (incf *fixture-accept-count*)
-                     (unwind-protect
-                          (let ((stream (usocket:socket-stream client)))
-                            (loop
-                              (unless (%serve-one stream) (return))
-                              (unless *fixture-keep-alive* (return))
-                              ;; :close-after-response says keep-alive but
-                              ;; hangs up, as a server whose idle timeout
-                              ;; fired does (#55)
-                              (when (eq *fixture-keep-alive* :close-after-response)
-                                (return))))
-                       (ignore-errors (usocket:socket-close client))
-                       (incf *fixture-close-count*)))
-                 (error ()
-                   (when (null *fixture-socket*) (return))))))
+             ;; Counts only while SERVER is the current fixture's: on Windows the
+             ;; accept blocked in a stopped fixture's thread returns after the next
+             ;; fixture reset the counters, and counted into its test (#136).
+             (flet ((current-p () (eq server *fixture-socket*)))
+               (loop
+                 (unless (current-p) (return))
+                 (handler-case
+                     (let ((client (usocket:socket-accept server
+                                                          :element-type '(unsigned-byte 8))))
+                       (unless (current-p)
+                         (ignore-errors (usocket:socket-close client))
+                         (return))
+                       (incf *fixture-accept-count*)
+                       (unwind-protect
+                            (let ((stream (usocket:socket-stream client)))
+                              (loop
+                                (unless (%serve-one stream) (return))
+                                (unless *fixture-keep-alive* (return))
+                                ;; :close-after-response says keep-alive but
+                                ;; hangs up, as a server whose idle timeout
+                                ;; fired does (#55)
+                                (when (eq *fixture-keep-alive* :close-after-response)
+                                  (return))))
+                         (ignore-errors (usocket:socket-close client))
+                         (when (current-p)
+                           (incf *fixture-close-count*))))
+                   (error ()
+                     (unless (current-p) (return)))))))
            :name "http-backend-async-fixture"))
     port))
 
 (defun stop-http-fixture ()
-  (let ((s *fixture-socket*))
+  "Stop the fixture and wait (at most 2 s) for its thread to end, so it
+   cannot touch the next fixture's counters (#136)."
+  (let ((s *fixture-socket*)
+        (thread *fixture-thread*))
     (setf *fixture-socket* nil
           *fixture-port* nil
           *fixture-handler* nil
-          *fixture-keep-alive* nil)
+          *fixture-keep-alive* nil
+          *fixture-thread* nil)
     (when s (ignore-errors (usocket:socket-close s)))
-    (when (and *fixture-thread* (bt:thread-alive-p *fixture-thread*))
-      (ignore-errors (bt:destroy-thread *fixture-thread*))
-      (setf *fixture-thread* nil))))
+    (when (and thread (bt:thread-alive-p thread))
+      (ignore-errors (bt:destroy-thread thread))
+      (loop repeat 400
+            while (bt:thread-alive-p thread)
+            do (sleep 0.005)))))
 
 (defun fixture-url (path)
   (format nil "http://127.0.0.1:~A~A" *fixture-port* path))
