@@ -191,54 +191,74 @@
         (ok (%wait-until (lambda () (null (%pump-threads))) 3)
             "the pump thread ended")))))
 
-(defun %h2-drip-request ()
-  "The live drip request; NIL plus the condition when the origin cannot be
-   reached (TLS or connection failure before any header), after one retry."
-  (let ((last nil))
-    (loop repeat 2
-          do (handler-case
-                 (return-from %h2-drip-request
-                   (let ((event-protocol:*event-backend* nil)
-                         (event-protocol:*event-loop* nil))
-                     (http:request :get "https://httpbingo.org/drip?duration=3&numbytes=3&delay=0"
-                                   ;; httpbingo answers 402 without one
-                                   :headers '(("user-agent" . "http-backend-async-tests"))
-                                   ;; identity here; encoded-stream-test
-                                   ;; covers gzip and br (http-protocol#47)
-                                   :accept-encoding nil
-                                   :timeout '(:connect 10 :read 10)
-                                   :want-stream t)))
-               ((or http-tls-error http-connection-error) (c)
-                 (setf last c)
-                 (sleep 1))))
-    (values nil last)))
+(defparameter +h2-drip-path+ "/http-backend-async/h2-drip"
+  "#73: the H2 :want-stream test drips from a local origin. It used
+   httpbingo.org /drip, which once closed a Windows runner's TLS connection
+   before any header.")
 
-(deftest sync-want-stream-h2-live
-  "Live H2 :want-stream via the blocking SEND: chunks arrive over time.
-   Gate with HTTP_ASYNC_H2_LIVE=1 (httpbingo.org /drip). Skipped when the
-   origin refuses the connection (a TLS EOF from Windows runners)."
-  (if (not (equal (uiop:getenv "HTTP_ASYNC_H2_LIVE") "1"))
-      (skip "set HTTP_ASYNC_H2_LIVE=1")
-      (with-async-test (eb el hb)
-        (declare (ignore eb el hb))
-        (let ((start (get-internal-real-time)))
-          (multiple-value-bind (res unreachable) (%h2-drip-request)
-            (if (null res)
-                (skip (format nil "httpbingo unreachable: ~A" unreachable))
-                (let ((returned (%elapsed-since start))
-                      (s (body-stream res))
-                      (times '()))
-                  (unwind-protect
-                       (loop for b = (read-byte s nil nil)
-                             while b do (push (%elapsed-since start) times))
-                    (close (response-body res)))
-                  (setf times (nreverse times))
-                  (ok (= 200 (response-status res)))
-                  (ok (eq :http/2 (response-http-version res)))
-                  (ok (= 3 (length times)))
-                  (ok (and times
-                           ;; relative: the round trip to the origin varies
-                           (< returned (- (car (last times)) 1.0))
-                           (< (first times) (- (car (last times)) 1.0)))
-                      (format nil "returned ~,2F s; bytes at ~{~,2F~^ ~}"
-                              returned times)))))))))
+(http2/server:define-exact-handler "/http-backend-async/h2-drip"
+    (lambda (connection stream)
+      ;; Headers at once, then one octet every 1.5 s; the last ends the stream.
+      (http2/core:send-headers stream '((:status "200")
+                                        ("content-type" "application/octet-stream")))
+      (http2/core:flush-http2-data connection)
+      (dotimes (i 3)
+        (unless (zerop i) (sleep 1.5))
+        (http2/core:write-data-frame stream
+                                     (make-array 1 :element-type '(unsigned-byte 8)
+                                                   :initial-element 42)
+                                     :end-stream (= i 2))
+        (http2/core:flush-http2-data connection))))
+
+(defun call-with-h2-drip-origin (fn)
+  "Run an HTTP/2 TLS origin (http2's threaded server, ALPN h2,
+   tests/certs/origin.crt) on a loopback port; call FN with the drip URL."
+  (multiple-value-bind (server url)
+      (http2/server:start 0 :dispatcher 'http2/server:detached-tls-threaded-dispatcher
+                          ;; the address the URL names: "localhost" (the
+                          ;; default) can bind ::1 only (CCL)
+                            :host "127.0.0.1"
+                            :certificate-file (%test-cert "origin.crt")
+                            :private-key-file (%test-cert "origin.key"))
+    (unwind-protect
+         (funcall fn (format nil "https://127.0.0.1:~D~A" (puri:uri-port url)
+                             +h2-drip-path+))
+      (ignore-errors (http2/server:stop server)))))
+
+(defun %h2-drip-request (url)
+  "The drip request: blocking SEND, no loop bound, :WANT-STREAM T."
+  (let ((event-protocol:*event-backend* nil)
+        (event-protocol:*event-loop* nil))
+    (http:request :get url
+                  :client (make-http-client *http-backend* :verify nil)
+                  ;; identity here; encoded-stream-test covers gzip and br
+                  ;; (http-protocol#47)
+                  :accept-encoding nil
+                  :timeout '(:connect 5 :read 5)
+                  :want-stream t)))
+
+(deftest sync-want-stream-h2-local
+  "H2 :want-stream via the blocking SEND: octets arrive over time (#73)."
+  (with-async-test (eb el hb)
+    (declare (ignore eb el))
+    (let ((*http-backend* hb))
+      (call-with-h2-drip-origin
+       (lambda (url)
+         (let* ((start (get-internal-real-time))
+                (res (%h2-drip-request url))
+                (returned (%elapsed-since start))
+                (s (body-stream res))
+                (times '()))
+           (unwind-protect
+                (loop for b = (read-byte s nil nil)
+                      while b do (push (%elapsed-since start) times))
+             (close (response-body res)))
+           (setf times (nreverse times))
+           (ok (= 200 (response-status res)))
+           (ok (eq :http/2 (response-http-version res)))
+           (ok (= 3 (length times)))
+           (ok (and times
+                    (< returned (- (car (last times)) 1.0))
+                    (< (first times) (- (car (last times)) 1.0)))
+               (format nil "returned ~,2F s; octets at ~{~,2F~^ ~}"
+                       returned times))))))))

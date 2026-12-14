@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.6.3"
+  :version "0.6.4"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -67,6 +67,7 @@
                ;; here, so ENSURE-HTTP2 / ENSURE-FAST-WEBSOCKET find them
                ;; loaded and do not call ASDF inside the test-op
                "http2/client" "fast-websocket"
+               "http2/server/threaded"
                ;; image-dump-test: child Lisps
                "process-protocol"
                "process-backend-uiop")
