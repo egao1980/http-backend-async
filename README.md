@@ -140,6 +140,13 @@ SBCL, CCL, ECL and LispWorks: each has a socket to file descriptor reader
 (`sb-bsd-sockets`, `ccl`, `comm`). ABCL does not (its sockets are Java
 objects): use another HTTP backend there.
 
+## Tests in 0.6.5
+
+- Each test has a deadline: 60 s, `HTTP_ASYNC_TEST_DEADLINE` (#78). Past it
+  the suite prints the test name and every thread's backtrace; in CI
+  (`CI=true` or `HTTP_ASYNC_TEST_DEADLINE_EXIT=1`) it then exits with
+  status 3, so a hang ends the job in a minute with a report
+
 ## Fixes in 0.5.2
 
 - A blocking WS `connect` without a bound loop works again: `client-io-group` takes a `ws-client` (it has no HTTP defaults) and gives the shared group. Since 0.4.0 it signalled `no-applicable-method` for `http-client-defaults`.

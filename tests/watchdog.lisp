@@ -1,14 +1,32 @@
 (in-package #:http-backend-async/tests)
 
 ;;; #78: a CI job hung until its 15-minute cancel and left no log of which
-;;; test it was in. The watchdog only reports: once a test runs longer than
-;;; *WATCHDOG-LIMIT* s it prints that test's name and (SBCL) every thread's
-;;; backtrace. It never stops or unwinds a test (cl-stack#464).
+;;; test it was in. The watchdog gives each test a deadline of
+;;; *WATCHDOG-LIMIT* s (HTTP_ASYNC_TEST_DEADLINE, default 60; the slowest
+;;; test takes ~30 s in CI). A known slow test raises its own with
+;;; WATCHDOG-ALLOW. Past it, the watchdog prints the test's name and (SBCL)
+;;; every thread's backtrace. In CI (CI=true, or
+;;; HTTP_ASYNC_TEST_DEADLINE_EXIT=1) it then exits the process with status 3,
+;;; so a hang ends the job in a minute with a report. It never unwinds a test
+;;; thread: exit is an abort that runs no other thread's code (cl-stack#464).
+
+(defun %env-seconds (name default)
+  (let ((v (uiop:getenv name)))
+    (or (and v (parse-integer v :junk-allowed t)) default)))
 
 (defvar *watchdog-limit*
-  (let ((v (uiop:getenv "HTTP_ASYNC_TEST_WATCHDOG")))
-    (or (and v (parse-integer v :junk-allowed t)) 180))
+  (%env-seconds "HTTP_ASYNC_TEST_DEADLINE"
+                ;; old name, from #117
+                (%env-seconds "HTTP_ASYNC_TEST_WATCHDOG" 60))
   "Seconds one test may run before the watchdog reports it.")
+
+(defvar *watchdog-exit*
+  (flet ((on (name) (member (uiop:getenv name) '("1" "true") :test #'equal)))
+    (and (or (on "HTTP_ASYNC_TEST_DEADLINE_EXIT") (on "CI")) t))
+  "True: after the report, exit the process with status 3.")
+
+(defvar *watchdog-test-limit* nil
+  "The running test's own deadline (WATCHDOG-ALLOW), or NIL.")
 
 (defvar *watchdog-output* *error-output*)
 (defvar *watchdog-test-start* nil)
@@ -19,10 +37,9 @@
 
 (defun %watchdog-test-name ()
   "Labels of the running test, read from rove's stats object."
-  (let ((fn (find-symbol "STATS-CONTEXT-LABELS" :rove/core/stats)))
-    (or (and fn *watchdog-stats*
-             (ignore-errors (funcall fn *watchdog-stats*)))
-        "(unknown test)")))
+  (or (and *watchdog-stats*
+           (ignore-errors (rove/core/stats:stats-context-labels *watchdog-stats*)))
+      "(unknown test)"))
 
 (defun %watchdog-report (seconds)
   (let ((out *watchdog-output*))
@@ -36,32 +53,69 @@
         (ignore-errors
           (sb-thread:interrupt-thread
            th (lambda ()
-                (ignore-errors (sb-debug:print-backtrace :count 25 :stream out))))))
+                (ignore-errors (sb-debug:print-backtrace :count 40 :stream out :from :interrupted-frame))))))
       (sleep 0.2))
     (finish-output out)))
 
 (defun %watchdog-main ()
   (loop until *watchdog-stop*
         do (sleep 1)
-           (let ((start *watchdog-test-start*))
+           (let ((start *watchdog-test-start*)
+                 (limit (or *watchdog-test-limit* *watchdog-limit*)))
              (when (and start (not (eql start *watchdog-reported*)))
                (let ((secs (floor (- (get-internal-real-time) start)
                                   internal-time-units-per-second)))
-                 (when (> secs *watchdog-limit*)
+                 (when (> secs limit)
                    (setf *watchdog-reported* start)
-                   (ignore-errors (%watchdog-report secs))))))))
+                   (ignore-errors (%watchdog-report secs))
+                   (when *watchdog-exit*
+                     (format *watchdog-output*
+                             "~&;; WATCHDOG: test deadline (~D s) passed: exiting~%"
+                             limit)
+                     (finish-output *watchdog-output*)
+                     ;; abort: no unwind, no exit hooks, no thread joins
+                     (uiop:quit 3 nil))))))))
 
-(defhook watchdog-mark :before
+(defun %watchdog-start ()
+  "Mark the running test's start; start the watchdog thread if needed."
   (setf *watchdog-test-start* (get-internal-real-time)
-        *watchdog-stats* (let ((s (find-symbol "*STATS*" :rove/core/stats)))
-                           (and s (boundp s) (symbol-value s))))
+        *watchdog-test-limit* nil
+        *watchdog-stats* rove/core/stats:*stats*)
   (unless (and *watchdog-thread* (bt:thread-alive-p *watchdog-thread*))
     (setf *watchdog-stop* nil
           *watchdog-thread* (bt:make-thread #'%watchdog-main
                                             :name "http-backend-async test watchdog"))))
+
+(defun watchdog-allow (seconds)
+  "Let the running test take up to SECONDS (a known slow case: say why)."
+  (setf *watchdog-test-limit* seconds))
+
+(defhook watchdog-mark :before
+  (%watchdog-start))
 
 (teardown
   (setf *watchdog-stop* t)
   (when *watchdog-thread*
     (ignore-errors (bt:join-thread *watchdog-thread*))
     (setf *watchdog-thread* nil)))
+
+(deftest watchdog-reports-a-test-past-its-deadline
+  ;; report only here: never exit from the suite's own check
+  (let ((out (make-string-output-stream))
+        (saved (list *watchdog-exit* *watchdog-output*)))
+    (unwind-protect
+         (progn
+           (setf *watchdog-exit* nil *watchdog-output* out)
+           ;; also run alone (RUN-TEST runs no hooks)
+           (%watchdog-start)
+           (watchdog-allow 1)
+           (sleep 3.5))
+      (setf *watchdog-test-limit* nil)
+      (destructuring-bind (exit output) saved
+        (setf *watchdog-exit* exit *watchdog-output* output)))
+    (let ((text (get-output-stream-string out)))
+      (ok (search "WATCHDOG: test" text) "report printed")
+      (ok (search "watchdog-reports-a-test-past-its-deadline" text :test #'char-equal)
+          "names the test")
+      (ok (search "test watchdog" text) "lists the threads")
+      (ng (search "exiting" text) "no exit when *WATCHDOG-EXIT* is false"))))
