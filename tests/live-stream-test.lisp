@@ -215,6 +215,9 @@
    tests/certs/origin.crt) on a loopback port; call FN with the drip URL."
   (multiple-value-bind (server url)
       (http2/server:start 0 :dispatcher 'http2/server:detached-tls-threaded-dispatcher
+                          ;; the address the URL names: "localhost" (the
+                          ;; default) can bind ::1 only (CCL)
+                            :host "127.0.0.1"
                             :certificate-file (%test-cert "origin.crt")
                             :private-key-file (%test-cert "origin.key"))
     (unwind-protect
