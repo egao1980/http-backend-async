@@ -11,11 +11,6 @@
   (count-if (lambda (w) (plusp (http-backend-async::io-worker-served w)))
             (%group-workers group)))
 
-(defmacro unless-ccl (&body body)
-  "BODY, or a skip on CCL: several I/O loops deadlock there (#113)."
-  #+ccl (progn body `(skip "CCL: one I/O thread (#113)"))
-  #-ccl `(progn ,@body))
-
 (defun %hammer (hb client origin threads per-thread &optional (path "/ok"))
   "THREADS x PER-THREAD blocking GETs through CLIENT. → the number answered
    ok, seconds taken."
@@ -66,7 +61,6 @@
 (deftest concurrent-callers-spread-over-workers
   "8 threads through a group of 4: every worker runs requests, each keeps
    its own keep-alive connections (accepts well below requests)."
-  (unless-ccl
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
       (let* ((client (make-http-client hb :io-threads 4 :timeout 10))
@@ -81,15 +75,14 @@
                (ok (<= (mt-accepts origin) 16)
                    (format nil "~D accepts for 400 requests" (mt-accepts origin)))
                (ok (zerop (io-group-in-flight group))))
-          (close-async-client client)))))))
+          (close-async-client client))))))
 
 (deftest group-throughput-bench
   "8 caller threads through a group of 1 and a group of 4 I/O threads (#108):
    prints requests/s and the 4-vs-1 ratio, asserts only what does not hang
    on the machine's load (#132): every request answered, and the group of 4
    ran requests on each of its threads."
-  (unless-ccl
-    (with-no-bound-loop (hb)
+  (with-no-bound-loop (hb)
       (with-mt-origin (origin)
         (let ((c1 (make-http-client hb :io-threads 1 :timeout 10))
               (c4 (make-http-client hb :io-threads 4 :timeout 10))
@@ -116,13 +109,12 @@
                          (format nil "requests per I/O thread: ~{~D~^ ~}" served)))
                    (ok (= 1 (%workers-used (client-io-group c1)))))
               (close-async-client c1)
-              (close-async-client c4))))))))
+              (close-async-client c4)))))))
 
 (deftest a-busy-loop-does-not-stall-the-group
   "Worker 0 is stuck in a callback for 2 s: a request placed on it waits,
    but one sent meanwhile from another thread runs on worker 1 at once. With
    one I/O thread it would wait the 2 s too."
-  (unless-ccl
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
       (let* ((client (make-http-client hb :io-threads 2 :timeout 10))
@@ -149,12 +141,11 @@
                  (setf fast-ms (round (* 1000 (%elapsed-since start)))))
                (ok (< fast-ms 1000) (format nil "the second request took ~D ms" fast-ms))
                (ok (%ok-text-p (%join stuck 10)) "the stuck one ends after the stall"))
-          (close-async-client client)))))))
+          (close-async-client client))))))
 
 (deftest limits-are-group-wide
   "60 threads at once on 4 workers: the per-host and the total limit bound
    the whole group, not each worker."
-  (unless-ccl
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
       (let* ((client (make-http-client hb :io-threads 4 :timeout 30
@@ -190,12 +181,11 @@
                (ok (every #'%ok-text-p results))
                (ok (<= (io-group-peak-in-flight group) 5)
                    (format nil "peak in flight ~D" (io-group-peak-in-flight group))))
-          (close-async-client client)))))))
+          (close-async-client client))))))
 
 (deftest close-fails-requests-on-every-worker
   "6 hanging requests on a group of 3: CLOSE-ASYNC-CLIENT fails them all with
    HTTP-CLIENT-CLOSED-ERROR at once and ends every I/O thread."
-  (unless-ccl
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
       (let* ((threads-before (length (%io-threads)))
@@ -221,11 +211,10 @@
             (format nil "~S" results))
         (ok (< (%elapsed-since started) 5) "they failed at once")
         (ok (%wait-until (lambda () (= threads-before (length (%io-threads)))) 5)
-            "every I/O thread ended"))))))
+            "every I/O thread ended")))))
 
 (deftest shutdown-stops-every-worker
   "SHUTDOWN-IO-GROUPS ends all threads of a shared group of several."
-  (unless-ccl
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
       (shutdown-io-groups)
@@ -241,12 +230,11 @@
         (ok (= 3 (io-group-io-threads (client-io-group (make-http-client hb)))))
         (shutdown-io-groups)
         (ok (%wait-until (lambda () (= threads-before (length (%io-threads)))) 5)
-            "every I/O thread ended"))))))
+            "every I/O thread ended")))))
 
 (deftest loop-group-bench
   "Prints requests/s for 8 caller threads by group size (the data behind
    DEFAULT-IO-THREADS). Asserts only that every request succeeded."
-  (unless-ccl
   (with-no-bound-loop (hb)
     (with-mt-origin (origin)
       (dolist (n '(1 2 4 8))
@@ -262,7 +250,7 @@
                    (format t "~&    group bench: 8 threads, ~D I/O thread~:P: ~,0F req/s (best of 3)~%"
                            n best)
                    (ok all-ok)))
-            (close-async-client client))))))))
+            (close-async-client client)))))))
 
 (deftest io-loop-error-prints
   "Its report read an unexported HTTP-PROTOCOL reader under the wrong
