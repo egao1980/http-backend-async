@@ -186,6 +186,7 @@
             (format nil "streamed GET connections: ~D" *drip-accepts*))))))
 
 (deftest connect-timeout-applies-to-setup-only
+  #+ccl (watchdog-allow 200) ; #139: CCL ignores :connect; the OS gives up after ~150 s
   ;; A routable-nowhere address never answers the SYN: the :connect limit
   ;; fails it, though :read is long. (TEST-NET-1, RFC 5737.)
   (with-async-test (eb el hb)
