@@ -36,10 +36,9 @@
 
 (defun default-io-threads ()
   "I/O threads per group when *IO-THREADS* is NIL: the processor count, at
-   most 4 (more did not add requests/s on loopback, #108). CCL: 1, several
-   loops deadlock in its callback lookup (#113)."
-  #+ccl 1
-  #-ccl (min 4 (or (%cpu-count) 2)))
+   most 4 (more did not add requests/s on loopback, #108). Every Lisp, CCL
+   too since event-backend-libuv 0.2.9 / event-backend-libev 0.2.5 (#113)."
+  (min 4 (or (%cpu-count) 2)))
 
 (defun %io-threads-wanted (n)
   (let ((n (or n *io-threads* (default-io-threads))))

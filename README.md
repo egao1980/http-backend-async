@@ -211,8 +211,10 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   with `wake-call` and waits; any number of threads share the loops.
 - Size: `:io-threads n` on `make-http-client` (implies `:io-loop :own`),
   or `*io-threads*` for new groups, the shared ones included. Default
-  `default-io-threads`: the processor count, at most 4. A worker's thread
-  starts with its first request.
+  `default-io-threads`: the processor count, at most 4, on every Lisp.
+  CCL: several loops need event-backend-libuv 0.2.9 or event-backend-libev
+  0.2.5 (an atomic wake queue; older ones lose a `wake-call`, #113). A
+  worker's thread starts with its first request.
 - Pick: the worker with the fewest requests in flight, the lowest index on
   a tie. One caller stays on worker 0 (one thread, its keep-alive
   connection reused); concurrent callers spread over the workers.
