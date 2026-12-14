@@ -115,7 +115,7 @@
         (setf *watchdog-exit* exit *watchdog-output* output)))
     (let ((text (get-output-stream-string out)))
       (ok (search "WATCHDOG: test" text) "report printed")
-      (ok (search "watchdog-reports-a-test-past-its-deadline" text)
+      (ok (search "watchdog-reports-a-test-past-its-deadline" text :test #'char-equal)
           "names the test")
       (ok (search "test watchdog" text) "lists the threads")
       (ng (search "exiting" text) "no exit when *WATCHDOG-EXIT* is false"))))
