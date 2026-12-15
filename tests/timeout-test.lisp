@@ -186,7 +186,6 @@
             (format nil "streamed GET connections: ~D" *drip-accepts*))))))
 
 (deftest connect-timeout-applies-to-setup-only
-  #+ccl (watchdog-allow 200) ; #139: CCL ignores :connect; the OS gives up after ~150 s
   ;; A routable-nowhere address never answers the SYN: the :connect limit
   ;; fails it, though :read is long. (TEST-NET-1, RFC 5737.)
   (with-async-test (eb el hb)
@@ -201,6 +200,74 @@
         (t
          (ok (search "connect timed out" (princ-to-string c)) (princ-to-string c))
          (ok (< secs 4.0) (format nil "failed after ~,2F s" secs)))))))
+
+(defun %connect-stays-silent-p (host port)
+  "T when a connect to HOST:PORT is still unanswered after half a second.
+   The probe runs on its own thread: a silent connect there ends when the OS
+   gives up, or with a reset once the listener closes."
+  (let* ((lock (bt:make-lock))
+         (done nil)
+         (sock nil))
+    (bt:make-thread
+     (lambda ()
+       (let ((s (ignore-errors
+                  (usocket:socket-connect host port
+                                          :element-type '(unsigned-byte 8)))))
+         (bt:with-lock-held (lock)
+           (if (eq done :abandoned)
+               (when s (usocket:socket-close s))
+               (setf sock s done t)))))
+     :name "silent-endpoint probe")
+    (sleep 0.5)
+    (bt:with-lock-held (lock)
+      (if done
+          (values nil sock)
+          (progn (setf done :abandoned) (values t nil))))))
+
+(defun call-with-silent-endpoint (fn)
+  "Call FN with (host port) of a local endpoint that never answers a SYN, or
+   NIL when this machine offers none. Offline, no TEST-NET. 127.0.0.2 is no
+   local address on macOS / BSD, so the packet is dropped; on Linux it is
+   local (refused), but a listener whose accept queue is full drops SYNs."
+  (let ((server (usocket:socket-listen "127.0.0.1" 0 :backlog 1 :reuseaddress t
+                                                     :element-type '(unsigned-byte 8)))
+        (held nil))
+    (unwind-protect
+         (let ((port (usocket:get-local-port server)))
+           (cond
+             ((%connect-stays-silent-p "127.0.0.2" port)
+              (funcall fn "127.0.0.2" port))
+             (t
+              ;; Fill the accept queue until a connect goes unanswered.
+              (loop repeat 8
+                    do (multiple-value-bind (silent sock)
+                           (%connect-stays-silent-p "127.0.0.1" port)
+                         (cond (silent (return (funcall fn "127.0.0.1" port)))
+                               (sock (push sock held))
+                               (t (return (funcall fn nil nil)))))
+                    finally (return (funcall fn nil nil))))))
+      (mapc (lambda (s) (ignore-errors (usocket:socket-close s))) held)
+      (ignore-errors (usocket:socket-close server)))))
+
+(deftest connect-timeout-ends-a-silent-connect
+  ;; #139: CCL connected blocking on the loop thread, so the :connect timer
+  ;; never ran and the request waited for the OS (~75-150 s).
+  (with-async-test (eb el hb)
+    (declare (ignore eb el hb))
+    (call-with-silent-endpoint
+     (lambda (host port)
+       (if (null host)
+           (skip "no silent local endpoint on this machine")
+           (multiple-value-bind (c secs)
+               (handler-case
+                   (%timeout-condition
+                    (lambda ()
+                      (%sync (format nil "http://~A:~D/" host port)
+                             '(:connect 1 :read 30))))
+                 (http-error (e) (values e 0)))
+             (ok (typep c 'http-timeout-error) (format nil "~S: ~A" (type-of c) c))
+             (ok (search "connect timed out" (princ-to-string c)) (princ-to-string c))
+             (ok (< secs 4.0) (format nil "failed after ~,2F s" secs))))))))
 
 (deftest phase-timeouts-shape
   (flet ((pt (x)

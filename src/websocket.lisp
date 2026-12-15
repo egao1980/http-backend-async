@@ -538,7 +538,35 @@
                (do-connect ()
                  (handler-case
                      (multiple-value-bind (usock status)
-                         (tcp-connect-nb host port)
+                         (tcp-connect-nb host port
+                                         :timeout 30.0
+                                         :on-async
+                                         (lambda (usock condition)
+                                           ;; Worker thread (no nonblocking connect
+                                           ;; on this Lisp, #139): hop onto the loop.
+                                           (let ((thunk
+                                                   (lambda ()
+                                                     (cond
+                                                       (finished-p (close-socket usock))
+                                                       (condition
+                                                        (fail (make-condition
+                                                               'ws-protocol:ws-connection-error
+                                                               :message (princ-to-string condition))))
+                                                       (t (adopt-socket usock :connected))))))
+                                             (handler-case
+                                                 (event-protocol:wake-call event-backend event-loop thunk)
+                                               (event-protocol:unsupported-operation ()
+                                                 (defer event-backend event-loop thunk)
+                                                 (ignore-errors (wake event-backend event-loop)))))))
+                       (setf phase :connecting)
+                       (unless (eq status :async)
+                         (adopt-socket usock status)))
+                   (error (e)
+                     (fail (make-condition 'ws-protocol:ws-connection-error
+                                           :message (princ-to-string e))))))
+               (adopt-socket (usock status)
+                 (handler-case
+                     (progn
                        (setf sock usock
                              fd (socket-fd sock)
                              phase :connecting)
