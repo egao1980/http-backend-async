@@ -94,6 +94,15 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.6.8
+
+- Windows (SBCL): a nonblocking connect no longer fails with "Socket error
+  in connect: 0 (The operation completed successfully.)" under GC load. SBCL
+  can clear the thread's Winsock error between the failed call and
+  `WSAGetLastError`, so the code read is 0. Connect now goes through Winsock
+  directly, and a lost code (connect, recv, send) means "not done yet": the
+  poll and `SO_ERROR` give the real outcome (#141).
+
 ## Fixes in 0.6.7
 
 - CCL, ECL and other Lisps without a nonblocking connect here: the TCP

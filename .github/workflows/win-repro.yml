@@ -4,6 +4,10 @@ on:
     branches: ['agent/win-connect-*']
 jobs:
   repro:
+    strategy:
+      fail-fast: false
+      matrix:
+        sbcl: ["2.6.7", "2.6.11"]
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -13,7 +17,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
         with:
-          sbcl-version: 2.6.7
+          sbcl-version: ${{ matrix.sbcl }}
           roswell-version: "26.02.116"
-      - name: repro
-        run: ros run -- --non-interactive --load scripts/ci/repro/wsa-errno.lisp
+      - name: minimal repro
+        run: ros run -- --non-interactive --no-userinit --load scripts/ci/repro/minimal.lisp
