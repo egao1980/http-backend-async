@@ -264,15 +264,22 @@ Returns (values usock :connected|:pending), or (values nil error) on immediate f
       (unless ok
         (ignore-errors (sb-bsd-sockets:socket-close sock))))))
 
-(defun tcp-connect-nb (host port &key addresses)
+(defun tcp-connect-nb (host port &key addresses timeout on-async)
   "Start TCP connect without blocking the event loop when possible.
 
 Returns (values usocket status) where STATUS is:
   :connected — ready for I/O
   :pending   — arm register-io :write, then TCP-CONNECT-FINISH
+  :async     — (USOCKET is NIL) the connect runs on a worker thread, which
+               calls ON-ASYNC with (usocket nil) or (nil condition)
 
 On SBCL, tries each DNS address until one connects or goes pending
-(immediate refusals/unreachable skip to the next; EINPROGRESS stops the walk)."
+(immediate refusals/unreachable skip to the next; EINPROGRESS stops the walk).
+Other Lisps have no nonblocking connect here: given ON-ASYNC, the blocking
+connect (bounded by TIMEOUT seconds) runs on its own thread, so the loop and
+its connect timeout keep running (#139); without it, it blocks the caller."
+  #+sbcl
+  (declare (ignore timeout on-async))
   #+sbcl
   (return-from tcp-connect-nb
     (let ((addrs (if addresses
@@ -280,19 +287,32 @@ On SBCL, tries each DNS address until one connects or goes pending
                      (%resolve-inet-addresses host)))
           (last-err nil))
       (dolist (addr addrs
-               (error 'http-connection-error
-                      :message (format nil "connect ~A:~A failed: ~A"
-                                       host port
-                                       (or last-err "no addresses"))))
+                    (error 'http-connection-error
+                           :message (format nil "connect ~A:~A failed: ~A"
+                                            host port
+                                            (or last-err "no addresses"))))
         (multiple-value-bind (usock status-or-err)
             (%try-connect-addr addr port)
           (if usock
               (return (values usock status-or-err))
               (setf last-err status-or-err))))))
   #-sbcl
-  (let ((usock (tcp-connect (or (first addresses) host) port)))
-    (set-socket-nonblocking usock t)
-    (values usock :connected)))
+  (flet ((connect ()
+           (let ((usock (tcp-connect (or (first addresses) host) port
+                                     :timeout timeout)))
+             (set-socket-nonblocking usock t)
+             usock)))
+    (if on-async
+        (progn
+          (bt:make-thread
+           (lambda ()
+             (multiple-value-bind (usock condition)
+                 (handler-case (values (connect) nil)
+                   (error (e) (values nil e)))
+               (funcall on-async usock condition)))
+           :name (format nil "http-backend-async connect ~A:~A" host port))
+          (values nil :async))
+        (values (connect) :connected))))
 
 (defun tcp-connect-finish (usock)
   "After writable interest: finish nonblocking connect.

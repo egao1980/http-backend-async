@@ -94,6 +94,15 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.6.7
+
+- CCL, ECL and other Lisps without a nonblocking connect here: the TCP
+  connect (DNS included) runs on its own thread, so the `:connect` timeout
+  fires and the loop keeps serving other requests. Before, the connect
+  blocked the loop thread: a silent host held a request on CCL for minutes,
+  whatever `:connect` said (#139). The worker's connect is bounded by
+  `:connect` too; a socket it opens after the request gave up is closed.
+
 ## Fixes in 0.6.2
 
 - An image that made a blocking request saves again (`save-lisp-and-die`,

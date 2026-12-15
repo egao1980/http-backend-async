@@ -1081,19 +1081,46 @@ reader never waits on a request that no longer runs.")
                                            :addresses (and (eq (route-form route) :direct)
                                                            (client-connect-addresses
                                                             (fourth (%ss-tls-opts st))
-                                                            (route-host route))))
-                         (setf sock usock
-                               (async-request-socket handle) sock
-                               fd (socket-fd sock)
-                               from-pool-p nil
-                               phase :connecting)
-                         (ecase status
-                           (:connected (on-connected))
-                           (:pending (arm-io :write))))
+                                                            (route-host route)))
+                                           :timeout connect-limit
+                                           :on-async #'on-async-connect)
+                         (setf phase :connecting)
+                         (unless (eq status :async)
+                           (adopt-dialed-socket usock status)))
                      (http-error (e) (fail e))
                      (error (e)
                        (fail (make-condition 'http-connection-error
                                              :message (princ-to-string e))))))
+                 (adopt-dialed-socket (usock status)
+                   (setf sock usock
+                         (async-request-socket handle) sock
+                         fd (socket-fd sock)
+                         from-pool-p nil
+                         phase :connecting)
+                   (ecase status
+                     (:connected (on-connected))
+                     (:pending (arm-io :write))))
+                 (on-async-connect (usock condition)
+                   "TCP-CONNECT-NB's worker thread (Lisps without a nonblocking connect,
+                  #139): hop onto the loop; a request that already failed (its connect
+                  timeout) closes the late socket."
+                   (call-on-loop
+                    (lambda ()
+                      (cond
+                        ((or (async-request-canceled-p handle)
+                             (not (eq phase :connecting)))
+                         (close-socket usock))
+                        (condition
+                         (fail (if (typep condition 'http-error)
+                                   condition
+                                   (make-condition 'http-connection-error
+                                                   :message (princ-to-string condition)))))
+                        (t
+                         (handler-case (adopt-dialed-socket usock :connected)
+                           (http-error (e) (fail e))
+                           (error (e)
+                             (fail (make-condition 'http-connection-error
+                                                   :message (princ-to-string e))))))))))
                  (fail (condition)
                    ;; After COMPLETE-REQUEST a late error (e.g. a stray ARM-IO
                    ;; from the reader thread) must not poison a body that was
