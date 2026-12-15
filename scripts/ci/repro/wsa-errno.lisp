@@ -45,8 +45,15 @@
   (mapc #'sb-thread:join-thread
         (loop repeat n collect (sb-thread:make-thread fn))))
 
+(defmacro wrapped ((wrap) &body body)
+  `(flet ((body () ,@body))
+     (ecase ,wrap
+       (:none (body))
+       (:without-gcing (sb-sys:without-gcing (body)))
+       (:without-interrupts (sb-sys:without-interrupts (body))))))
+
 ;;; Phase 1: nonblocking connect through sb-bsd-sockets (what tcp-connect-nb does)
-(defun connect-phase (label port garbage)
+(defun connect-phase (label port garbage &optional (wrap :none))
   (setf *stop* nil)
   (let ((g (and garbage (garbage-thread))))
     (run-threads 8 (lambda ()
@@ -54,19 +61,20 @@
                        (let ((s (make-instance 'sb-bsd-sockets:inet-socket
                                                :type :stream :protocol :tcp)))
                          (setf (sb-bsd-sockets:non-blocking-mode s) t)
-                         (handler-case (progn (sb-bsd-sockets:socket-connect s #(127 0 0 1) port)
-                                              (note :connected))
-                           (sb-bsd-sockets:socket-error (e)
-                             (note (sb-bsd-sockets::socket-error-errno e))))
+                         (note (wrapped (wrap)
+                                        (handler-case (progn (sb-bsd-sockets:socket-connect s #(127 0 0 1) port)
+                                                        :connected)
+                                          (sb-bsd-sockets:socket-error (e)
+                                            (sb-bsd-sockets::socket-error-errno e)))))
                          (sleep 0.001)
                          (sb-bsd-sockets:socket-close s)))))
     (setf *stop* t)
     (when g (sb-thread:join-thread g)))
-  (report label))
+  (report (format nil "~A [~(~A~)]" label wrap)))
 
 ;;; Phase 2: recv on a connected, idle nonblocking socket, WSAGetLastError in
 ;;; a second call (what %wsa-io does)
-(defun recv-phase (label lsock garbage)
+(defun recv-phase (label lsock garbage &optional (wrap :none))
   (setf *stop* nil)
   (let ((g (and garbage (garbage-thread)))
         (port (port-of lsock)))
@@ -77,21 +85,24 @@
                        (sb-bsd-sockets:socket-connect c #(127 0 0 1) port)
                        (setf (sb-bsd-sockets:non-blocking-mode c) t)
                        (let ((h (sb-bsd-sockets:socket-file-descriptor c)))
-                         (dotimes (i 20000)
-                           (let ((n (sb-sys:with-pinned-objects (buf)
-                                      (sb-alien:alien-funcall
-                                       (sb-alien:extern-alien "recv" (function sb-alien:int sb-alien:unsigned-long
-                                                                               sb-sys:system-area-pointer
-                                                                               sb-alien:int sb-alien:int))
-                                       h (sb-sys:vector-sap buf) 16 0))))
-                             (if (minusp n)
-                                 (note (sb-alien:alien-funcall
-                                        (sb-alien:extern-alien "WSAGetLastError" (function sb-alien:int))))
-                                 (note :data)))))
+                         (dotimes (i 3000)
+                           (note
+                            (wrapped (wrap)
+                                     (let ((n (sb-sys:with-pinned-objects (buf)
+                                                (sb-alien:alien-funcall
+                                                 (sb-alien:extern-alien "recv" (function sb-alien:int sb-alien:unsigned-long
+                                                                                         sb-sys:system-area-pointer
+                                                                                         sb-alien:int sb-alien:int))
+                                                 h (sb-sys:vector-sap buf) 16 0))))
+                                       (if (minusp n)
+                                           (sb-alien:alien-funcall
+                                            (sb-alien:extern-alien "WSAGetLastError" (function sb-alien:int)))
+                                           :data))))
+                           (when (zerop (mod i 4)) (sleep 0.001))))
                        (sb-bsd-sockets:socket-close c))))
     (setf *stop* t)
     (when g (sb-thread:join-thread g)))
-  (report label))
+  (report (format nil "~A [~(~A~)]" label wrap)))
 
 (let* ((l1 (make-listener))
        (accepted nil)
@@ -102,10 +113,11 @@
              :name "accept")))
   (declare (ignorable acc))
   (connect-phase "connect, no gc pressure" (port-of l1) nil)
-  (connect-phase "connect, gc pressure" (port-of l1) t)
-  (connect-phase "connect, gc pressure 2" (port-of l1) t)
+  (dolist (wrap '(:none :without-interrupts :without-gcing :none))
+    (connect-phase "connect, gc pressure" (port-of l1) t wrap))
   (recv-phase "recv, no gc pressure" l1 nil)
-  (recv-phase "recv, gc pressure" l1 t)
+  (dolist (wrap '(:none :without-interrupts :without-gcing))
+    (recv-phase "recv, gc pressure" l1 t wrap))
   (format t "~&done~%")
   (finish-output)
   (sb-ext:exit :code 0 :abort t))
