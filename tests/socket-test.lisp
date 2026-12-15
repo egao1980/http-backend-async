@@ -23,3 +23,76 @@
              (http-backend-async::%soft-setf :http-backend-async/tests
                                              "SOFT-SETF-PROBE")))
   (ok (null (http-backend-async::%soft :cl "NO-SUCH-SYMBOL-60"))))
+
+;;; #141: SBCL on Windows can lose the Winsock error code of a failed
+;;; nonblocking connect or recv when the thread stops for GC between the call
+;;; and WSAGetLastError, which then reads 0. A lost code means "not done
+;;; yet"; the poll and SO_ERROR give the outcome.
+
+(deftest test-wsa-lost-code-is-pending
+  (ok (http-backend-async::%wsa-pending-code-p 0))
+  (ok (http-backend-async::%wsa-pending-code-p 10035))
+  (ok (http-backend-async::%wsa-pending-code-p 10036))
+  (ok (not (http-backend-async::%wsa-pending-code-p 10061)))
+  (ok (not (http-backend-async::%wsa-pending-code-p 10054))))
+
+(defun %connect-and-finish (port)
+  "Nonblocking connect to 127.0.0.1:PORT, then TCP-CONNECT-FINISH until it
+answers T. → NIL when connected, else the condition."
+  (handler-case
+      (multiple-value-bind (usock status)
+          (http-backend-async::tcp-connect-nb "127.0.0.1" port)
+        (unwind-protect
+             (progn
+               (when (eq status :pending)
+                 (unless (loop repeat 2500
+                                 thereis (http-backend-async::tcp-connect-finish usock)
+                               do (sleep 0.002))
+                   (error "connect still pending")))
+               nil)
+          (ignore-errors (usocket:socket-close usock))))
+    (error (e) e)))
+
+(deftest test-nb-connect-under-gc-load
+  ;; 8 threads x 200 nonblocking connects while another thread conses: on
+  ;; Windows some connects failed with "Socket error in connect: 0" (#141).
+  (let* ((server (usocket:socket-listen "127.0.0.1" 0 :backlog 1024
+                                                      :reuse-address t
+                                                      :element-type '(unsigned-byte 8)))
+         (port (usocket:get-local-port server))
+         (stop nil)
+         (lock (bt:make-lock))
+         (failures '())
+         (acceptor (bt:make-thread
+                    (lambda ()
+                      (loop until stop
+                            do (when (usocket:wait-for-input server :timeout 0.05
+                                                                    :ready-only t)
+                                 (let ((s (ignore-errors (usocket:socket-accept server))))
+                                   ;; closed at once: no unread data, so the client sees a FIN, not a reset
+                                   (when s (usocket:socket-close s))))))
+                    :name "141 acceptor"))
+         (garbage (bt:make-thread
+                   (lambda ()
+                     (loop until stop
+                           do (let ((l '()))
+                                (dotimes (i 20000) (push (make-array 8) l))
+                                (length l))))
+                   :name "141 garbage")))
+    (unwind-protect
+         (mapc #'bt:join-thread
+               (loop repeat 8
+                     collect (bt:make-thread
+                              (lambda ()
+                                (dotimes (i 200)
+                                  (let ((e (%connect-and-finish port)))
+                                    (when e
+                                      (bt:with-lock-held (lock)
+                                        (push (princ-to-string e) failures)))))))))
+      (setf stop t)
+      (bt:join-thread acceptor)
+      (bt:join-thread garbage)
+      (usocket:socket-close server))
+    (ok (null failures)
+        (format nil "~D of 1600 connects failed~@[, first: ~A~]"
+                (length failures) (first failures)))))

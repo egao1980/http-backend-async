@@ -249,6 +249,22 @@ Returns (values usock :connected|:pending), or (values nil error) on immediate f
            (setf usock (usocket::make-stream-socket
                         :socket sock
                         :stream usocket::*dummy-stream*))
+           #+win32
+           (let ((outcome (%wsa-connect sock addr port)))
+             (case outcome
+               (:connected
+                (%ensure-connected-stream usock)
+                (setf ok t)
+                (values usock :connected))
+               (:pending
+                (setf ok t)
+                (values usock :pending))
+               (t
+                (values nil (make-condition
+                             'http-connection-error
+                             :message (format nil "~A (~D)"
+                                              (%wsa-error-name outcome) outcome))))))
+           #-win32
            (handler-case
                (progn
                  (sb-bsd-sockets:socket-connect sock addr port)
@@ -341,6 +357,11 @@ Returns NIL if connect still pending (spurious wakeup)."
                     (search "ENOTCONN" msg :test #'char-equal)
                     (search "EINVAL" msg :test #'char-equal))
                 nil)
+               ;; Windows: SO_ERROR (an out-parameter, always reliable) says no
+               ;; error, and getpeername's own code may be lost (#141): not
+               ;; connected yet.
+               #+win32
+               ((eql err 0) nil)
                (t
                 (error 'http-connection-error
                        :message (format nil "connect failed: ~A" e))))))))))
@@ -433,11 +454,52 @@ other error → HTTP-CONNECTION-ERROR."
 
 (defun %wsa-error-name (code)
   (case code
+    (0 "error code lost")
     (10004 "WSAEINTR") (10035 "WSAEWOULDBLOCK") (10036 "WSAEINPROGRESS")
-    (10038 "WSAENOTSOCK") (10050 "WSAENETDOWN") (10052 "WSAENETRESET")
-    (10053 "WSAECONNABORTED") (10054 "WSAECONNRESET") (10057 "WSAENOTCONN")
-    (10058 "WSAESHUTDOWN") (10060 "WSAETIMEDOUT")
+    (10037 "WSAEALREADY") (10038 "WSAENOTSOCK") (10047 "WSAEAFNOSUPPORT")
+    (10048 "WSAEADDRINUSE") (10049 "WSAEADDRNOTAVAIL") (10050 "WSAENETDOWN")
+    (10051 "WSAENETUNREACH") (10052 "WSAENETRESET") (10053 "WSAECONNABORTED")
+    (10054 "WSAECONNRESET") (10055 "WSAENOBUFS") (10057 "WSAENOTCONN")
+    (10058 "WSAESHUTDOWN") (10060 "WSAETIMEDOUT") (10061 "WSAECONNREFUSED")
+    (10065 "WSAEHOSTUNREACH")
     (t "WSA error")))
+
+;;; SBCL on Windows can clear the thread's last error between a failed
+;;; Winsock call and the WSAGetLastError call after it: under GC load a
+;;; nonblocking connect or recv then reads 0 ("The operation completed
+;;; successfully"), not WSAEWOULDBLOCK (#141). Wrapping the two calls in
+;;; WITHOUT-GCING or WITHOUT-INTERRUPTS does not stop it. A lost code is
+;;; read as "not done yet": the poll that follows and SO_ERROR (an
+;;; out-parameter) give the real outcome.
+
+(defun %wsa-pending-code-p (code)
+  "True when Winsock error CODE after a failed nonblocking connect, recv or
+send means the operation is not done yet: WSAEWOULDBLOCK, WSAEINPROGRESS,
+WSAEINTR, or 0 (the code was lost, #141)."
+  (and (member code (list 0 +wsaewouldblock+ +wsaeintr+ +wsaeinprogress+)) t))
+
+#+(and sbcl win32)
+(defun %wsa-connect (sock addr port)
+  "connect nonblocking SB-BSD-SOCKETS socket SOCK to ADDR (4 or 16 octets)
+and PORT through Winsock, reading WSAGetLastError right after (#141).
+→ :CONNECTED, :PENDING, or the Winsock error code."
+  (let* ((handle (sb-bsd-sockets:socket-file-descriptor sock))
+         (ipv6 (= 16 (length addr)))
+         ;; sockaddr_in6 is 28 bytes, address at 8; sockaddr_in 16, at 4
+         (size (if ipv6 28 16)))
+    (cffi:with-foreign-object (sa :uint8 size)
+      (dotimes (i size)
+        (setf (cffi:mem-aref sa :uint8 i) 0))
+      (setf (cffi:mem-ref sa :uint16 0) (if ipv6 23 2) ; AF_INET6 / AF_INET
+            (cffi:mem-aref sa :uint8 2) (ldb (byte 8 8) port)
+            (cffi:mem-aref sa :uint8 3) (ldb (byte 8 0) port))
+      (dotimes (i (length addr))
+        (setf (cffi:mem-aref sa :uint8 (+ (if ipv6 8 4) i)) (aref addr i)))
+      (if (zerop (cffi:foreign-funcall "connect" :uintptr handle :pointer sa
+                                                 :int size :int))
+          :connected
+          (let ((err (cffi:foreign-funcall "WSAGetLastError" :int)))
+            (if (%wsa-pending-code-p err) :pending err))))))
 
 #+(and sbcl win32)
 (defun %wsa-io (usock operation octets start end)
@@ -467,7 +529,7 @@ Winsock error → HTTP-CONNECTION-ERROR."
        (when (and (eq operation :recv) (not (eq buf octets)))
          (replace octets buf :start1 start :end2 n))
        n)
-      ((member err (list +wsaewouldblock+ +wsaeintr+ +wsaeinprogress+)) nil)
+      ((%wsa-pending-code-p err) nil)
       (t (error 'http-connection-error
                 :message (format nil "socket ~(~a~) failed: ~a (~d)"
                                  operation (%wsa-error-name err) err))))))
