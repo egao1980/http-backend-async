@@ -1,0 +1,19 @@
+name: win-repro
+on:
+  push:
+    branches: ['agent/win-connect-*']
+jobs:
+  repro:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
+        with:
+          sbcl-version: 2.6.7
+          roswell-version: "26.02.116"
+      - name: repro
+        run: ros run -- --non-interactive --load scripts/ci/repro/wsa-errno.lisp
