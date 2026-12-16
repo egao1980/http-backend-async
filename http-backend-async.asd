@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.6.8"
+  :version "0.6.9"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -30,8 +30,8 @@
   :properties
   (:cl-repo
    (:ci (:with ("http2" "fast-websocket")
-         ;; The event backend is a matrix choice: a local `cl-repo test`
-         ;; installs and loads the same one CI does.
+               ;; The event backend is a matrix choice: a local `cl-repo test`
+               ;; installs and loads the same one CI does.
          :env (("HTTP_ASYNC_EVENT_BACKEND" :default "libuv"
                 :install t :load-before-test t
                 :systems (("libuv" "event-backend-libuv")
