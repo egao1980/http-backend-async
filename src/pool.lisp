@@ -21,7 +21,7 @@
    sets it per pool.")
 
 (defclass lru-connection-pool (http-connection-pool)
-  ((lock :initform (bt:make-lock "http-connection-pool") :reader lru-pool-lock)
+  ((lock :initform (stack-concurrency:make-lock :name "http-connection-pool") :reader lru-pool-lock)
    (table :initform (make-hash-table :test #'equal) :reader lru-pool-table)
    (head :initform nil :accessor lru-pool-head)
    (tail :initform nil :accessor lru-pool-tail)
@@ -72,25 +72,29 @@ server sent no Keep-Alive timeout is not reused, or NIL (*POOL-IDLE-LIMIT*)."))
       (%lru-unlink pool tail)
       (values (lru-entry-connection tail) (lru-entry-on-evict tail)))))
 
+(defun %discard-evicted (pool connection callback)
+  "Notify once before discarding a detached entry. Called outside the pool lock."
+  (when callback (ignore-errors (funcall callback connection)))
+  (ignore-errors (pool-discard pool connection)))
+
 (defmethod pool-acquire ((pool lru-connection-pool) key)
-  (bt:with-lock-held ((lru-pool-lock pool))
-    (loop
-      (let ((entries (gethash key (lru-pool-table pool))))
-        (unless entries
-          (return-from pool-acquire nil))
-        (let* ((entry (car entries))
-               (conn (lru-entry-connection entry)))
-          (%lru-unlink pool entry)
-          (if (connection-alive-p conn)
-              (return-from pool-acquire conn)
-              (ignore-errors (pool-discard pool conn))))))))
+  (loop
+    (let* ((entry (stack-concurrency:with-lock ((lru-pool-lock pool))
+                    (let ((head (first (gethash key (lru-pool-table pool)))))
+                      (when head (%lru-unlink pool head))
+                      head)))
+           (conn (and entry (lru-entry-connection entry))))
+      (unless entry (return nil))
+      ;; The detached entry is ours. Probe and notify outside the pool lock.
+      (when (connection-alive-p conn) (return conn))
+      (%discard-evicted pool conn (lru-entry-on-evict entry)))))
 
 (defmethod pool-release ((pool lru-connection-pool) key connection &key on-evict)
   (unless (connection-alive-p connection)
     (pool-discard pool connection)
     (return-from pool-release nil))
   (let (evicted-conn evicted-cb)
-    (bt:with-lock-held ((lru-pool-lock pool))
+    (stack-concurrency:with-lock ((lru-pool-lock pool))
       (let* ((entry (make-instance 'lru-pool-entry
                                    :key key
                                    :connection connection
@@ -108,19 +112,16 @@ server sent no Keep-Alive timeout is not reused, or NIL (*POOL-IDLE-LIMIT*)."))
         (when (> (lru-pool-count pool) (lru-pool-max-size pool))
           (setf (values evicted-conn evicted-cb) (%lru-evict-tail pool)))))
     (when evicted-conn
-      (when evicted-cb
-        (ignore-errors (funcall evicted-cb evicted-conn)))
-      (ignore-errors (pool-discard pool evicted-conn)))
+      (%discard-evicted pool evicted-conn evicted-cb))
     t))
 
 (defmethod pool-clear ((pool lru-connection-pool))
   (loop
     (multiple-value-bind (conn cb)
-        (bt:with-lock-held ((lru-pool-lock pool))
+        (stack-concurrency:with-lock ((lru-pool-lock pool))
           (%lru-evict-tail pool))
       (unless conn (return))
-      (when cb (ignore-errors (funcall cb conn)))
-      (ignore-errors (pool-discard pool conn)))))
+      (%discard-evicted pool conn cb))))
 
 (setf http-protocol:*connection-pool-constructor*
       (lambda (&key (max-size 8))
@@ -176,12 +177,12 @@ server sent no Keep-Alive timeout is not reused, or NIL (*POOL-IDLE-LIMIT*)."))
   "EVENT-LOOP → small integer id, for LOOP-POOL-KEY. Weak on the key where
    the implementation allows it.")
 
-(defvar *loop-ids-lock* (bt:make-lock "http-backend-async loop ids"))
+(defvar *loop-ids-guard* (stack-concurrency:make-lock :name "http-backend-async loop ids"))
 (defvar *next-loop-id* 0)
 
 (defun loop-id (event-loop)
   "A small integer naming EVENT-LOOP, stable while it lives."
-  (bt:with-lock-held (*loop-ids-lock*)
+  (stack-concurrency:with-lock (*loop-ids-guard*)
     (or (gethash event-loop *loop-ids*)
         (setf (gethash event-loop *loop-ids*) (incf *next-loop-id*)))))
 
@@ -198,7 +199,7 @@ server sent no Keep-Alive timeout is not reused, or NIL (*POOL-IDLE-LIMIT*)."))
   (when (typep pool 'lru-connection-pool)
     (let* ((mark (format nil "|loop~D" (loop-id event-loop)))
            (dropped
-             (bt:with-lock-held ((lru-pool-lock pool))
+             (stack-concurrency:with-lock ((lru-pool-lock pool))
                (let ((victims '()))
                  (maphash (lambda (key entries)
                             (when (and (stringp key) (search mark key)
@@ -211,7 +212,5 @@ server sent no Keep-Alive timeout is not reused, or NIL (*POOL-IDLE-LIMIT*)."))
                  (dolist (e victims) (%lru-unlink pool e))
                  victims))))
       (dolist (e dropped)
-        (when (lru-entry-on-evict e)
-          (ignore-errors (funcall (lru-entry-on-evict e) (lru-entry-connection e))))
-        (ignore-errors (pool-discard pool (lru-entry-connection e))))
+        (%discard-evicted pool (lru-entry-connection e) (lru-entry-on-evict e)))
       (length dropped))))

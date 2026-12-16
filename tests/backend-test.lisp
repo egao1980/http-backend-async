@@ -162,7 +162,7 @@
   "Listener on 127.0.0.1 that answers one request with 200 BODY. → (values port thread)."
   (let* ((server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t :element-type '(unsigned-byte 8)))
          (port (usocket:get-local-port server))
-         (thread (bt:make-thread
+         (thread (stack-concurrency:make-thread
                   (lambda ()
                     (unwind-protect
                          (let* ((client (usocket:socket-accept server :element-type '(unsigned-byte 8)))
@@ -197,7 +197,7 @@
           (ok (= 200 (response-status res)))
           (ok (equalp (babel:string-to-octets "other") (response-body res)))
           (ok (= 1 (length (response-history res)))))))
-    (bt:join-thread thread)))
+    (stack-concurrency:join-thread thread)))
 
 (deftest test-redirect-chain
   (with-http-fixture ()
@@ -274,28 +274,28 @@
          (peak 0)
          (s (http-backend-async::make-async-body-input-stream :limit limit))
          (producer
-          (bt:make-thread
-           (lambda ()
-             (loop with pos = 0
-                   while (< pos body-size)
-                   do (loop while (http-backend-async::async-body-full-p s)
-                            do (sleep 0.0005))
-                      (let* ((n (min chunk (- body-size pos)))
-                             (piece (make-array n :element-type '(unsigned-byte 8)
-                                                  :initial-element 7)))
-                        (http-backend-async::async-body-feed s piece)
-                        (bt:with-lock-held ((http-backend-async::async-body-lock s))
-                          (setf peak (max peak (http-backend-async::async-body-buffered s))))
-                        (incf pos n)))
-             (http-backend-async::async-body-eof s))
-           :name "async-body-producer")))
+           (stack-concurrency:make-thread
+            (lambda ()
+              (loop with pos = 0
+                    while (< pos body-size)
+                    do (loop while (http-backend-async::async-body-full-p s)
+                             do (sleep 0.0005))
+                       (let* ((n (min chunk (- body-size pos)))
+                              (piece (make-array n :element-type '(unsigned-byte 8)
+                                                   :initial-element 7)))
+                         (http-backend-async::async-body-feed s piece)
+                         (stack-concurrency:with-lock ((http-backend-async::async-body-lock s))
+                           (setf peak (max peak (http-backend-async::async-body-buffered s))))
+                         (incf pos n)))
+              (http-backend-async::async-body-eof s))
+            :name "async-body-producer")))
     (let ((buf (make-array 128 :element-type '(unsigned-byte 8)))
           (got 0))
       (loop for n = (read-sequence buf s)
             while (plusp n)
             do (incf got n)
                (sleep 0.0002))
-      (bt:join-thread producer)
+      (stack-concurrency:join-thread producer)
       (ok (= body-size got))
       ;; One in-flight chunk may land after FULL-P was false → limit+chunk.
       (ok (<= peak (+ limit chunk)))

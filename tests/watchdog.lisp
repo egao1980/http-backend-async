@@ -11,7 +11,7 @@
 ;;; thread: exit is an abort that runs no other thread's code (cl-stack#464).
 
 (defun %env-seconds (name default)
-  (let ((v (uiop:getenv name)))
+  (let ((v (process-protocol:environment-variable name)))
     (or (and v (parse-integer v :junk-allowed t)) default)))
 
 (defvar *watchdog-limit*
@@ -21,7 +21,7 @@
   "Seconds one test may run before the watchdog reports it.")
 
 (defvar *watchdog-exit*
-  (flet ((on (name) (member (uiop:getenv name) '("1" "true") :test #'equal)))
+  (flet ((on (name) (member (process-protocol:environment-variable name) '("1" "true") :test #'equal)))
     (and (or (on "HTTP_ASYNC_TEST_DEADLINE_EXIT") (on "CI")) t))
   "True: after the report, exit the process with status 3.")
 
@@ -45,13 +45,13 @@
   (let ((out *watchdog-output*))
     (format out "~&;; WATCHDOG: test ~S still running after ~D s~%"
             (%watchdog-test-name) seconds)
-    (dolist (th (bt:all-threads))
-      (format out "~&;; thread ~S~%" (bt:thread-name th))
+    (dolist (th (stack-concurrency:all-threads))
+      (format out "~&;; thread ~S~%" (stack-concurrency:thread-name th))
       #+sbcl
-      (unless (eq th (bt:current-thread))
+      (unless (eq th (stack-concurrency:current-thread))
         ;; prints and returns: no unwind in the target thread
         (ignore-errors
-          (sb-thread:interrupt-thread
+          (stack-concurrency:interrupt-thread
            th (lambda ()
                 (ignore-errors (sb-debug:print-backtrace :count 40 :stream out :from :interrupted-frame))))))
       (sleep 0.2))
@@ -81,10 +81,10 @@
   (setf *watchdog-test-start* (get-internal-real-time)
         *watchdog-test-limit* nil
         *watchdog-stats* rove/core/stats:*stats*)
-  (unless (and *watchdog-thread* (bt:thread-alive-p *watchdog-thread*))
+  (unless (and *watchdog-thread* (stack-concurrency:thread-alive-p *watchdog-thread*))
     (setf *watchdog-stop* nil
-          *watchdog-thread* (bt:make-thread #'%watchdog-main
-                                            :name "http-backend-async test watchdog"))))
+          *watchdog-thread* (stack-concurrency:make-thread #'%watchdog-main
+                                                           :name "http-backend-async test watchdog"))))
 
 (defun watchdog-allow (seconds)
   "Let the running test take up to SECONDS (a known slow case: say why)."

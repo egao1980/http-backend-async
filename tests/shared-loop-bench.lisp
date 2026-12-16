@@ -7,25 +7,25 @@
 (defvar *loops-made* 0
   "MAKE-EVENT-LOOP calls in this image (the :BEFORE method below).")
 
-(defvar *loops-made-lock* (bt:make-lock "loops-made"))
+(defvar *loops-made-guard* (stack-concurrency:make-lock :name "loops-made"))
 
 (defmethod make-event-loop :before ((backend event-protocol:event-backend) &key)
-  (bt:with-lock-held (*loops-made-lock*)
+  (stack-concurrency:with-lock (*loops-made-guard*)
     (incf *loops-made*)))
 
 (defstruct (mt-origin (:conc-name mt-))
   socket port thread
-  (lock (bt:make-lock "mt-origin"))
+  (lock (stack-concurrency:make-lock :name "mt-origin"))
   (accepts 0) (requests 0) (active 0) (peak 0)
   (conns '()) (stopped nil))
 
 (defun %mt-count (origin slot delta)
-  (bt:with-lock-held ((mt-lock origin))
+  (stack-concurrency:with-lock ((mt-lock origin))
     (ecase slot
       (:accepts (incf (mt-accepts origin) delta))
       (:requests (incf (mt-requests origin) delta))
       (:active (incf (mt-active origin) delta)
-       (setf (mt-peak origin) (max (mt-peak origin) (mt-active origin)))))))
+               (setf (mt-peak origin) (max (mt-peak origin) (mt-active origin)))))))
 
 (defun %mt-query-int (path name default)
   (let* ((q (position #\? path))
@@ -80,7 +80,7 @@
          (origin (make-mt-origin :socket server
                                  :port (usocket:get-local-port server))))
     (setf (mt-thread origin)
-          (bt:make-thread
+          (stack-concurrency:make-thread
            (lambda ()
              (loop
                (let ((client (handler-case
@@ -92,9 +92,9 @@
                    (ignore-errors (usocket:socket-close client))
                    (return))
                  (%mt-count origin :accepts 1)
-                 (bt:with-lock-held ((mt-lock origin))
+                 (stack-concurrency:with-lock ((mt-lock origin))
                    (push client (mt-conns origin)))
-                 (bt:make-thread
+                 (stack-concurrency:make-thread
                   (lambda ()
                     (unwind-protect
                          (handler-case
@@ -107,26 +107,26 @@
     origin))
 
 (defun %join (thread seconds)
-  "BT:JOIN-THREAD with a deadline, so a hang fails the test instead of
+  "stack-concurrency:join-thread with a deadline, so a hang fails the test instead of
    blocking the run: → (values result T), or (values :timeout NIL)."
   (let ((end (+ (get-internal-real-time) (* seconds internal-time-units-per-second))))
-    (loop while (and (bt:thread-alive-p thread) (< (get-internal-real-time) end))
+    (loop while (and (stack-concurrency:thread-alive-p thread) (< (get-internal-real-time) end))
           do (sleep 0.02))
-    (if (bt:thread-alive-p thread)
+    (if (stack-concurrency:thread-alive-p thread)
         (values :timeout nil)
-        (values (bt:join-thread thread) t))))
+        (values (stack-concurrency:join-thread thread) t))))
 
 (defun %mt-stop (origin)
   (setf (mt-stopped origin) t)
   ;; Linux: closing a listening socket does not wake a thread blocked in
   ;; accept(). Connect once, so it returns and sees STOPPED.
   (ignore-errors
-   (usocket:socket-close
-    (usocket:socket-connect "127.0.0.1" (mt-port origin)
-                            :element-type '(unsigned-byte 8) :timeout 2)))
+    (usocket:socket-close
+     (usocket:socket-connect "127.0.0.1" (mt-port origin)
+                             :element-type '(unsigned-byte 8) :timeout 2)))
   (%join (mt-thread origin) 5)
   (ignore-errors (usocket:socket-close (mt-socket origin)))
-  (dolist (c (bt:with-lock-held ((mt-lock origin)) (mt-conns origin)))
+  (dolist (c (stack-concurrency:with-lock ((mt-lock origin)) (mt-conns origin)))
     (ignore-errors (usocket:socket-close c))))
 
 (defmacro with-mt-origin ((var) &body body)
@@ -138,9 +138,9 @@
 
 (defun %io-threads ()
   (remove-if-not (lambda (th)
-                   (and (bt:thread-alive-p th)
-                        (search "http-backend-async io" (bt:thread-name th))))
-                 (bt:all-threads)))
+                   (and (stack-concurrency:thread-alive-p th)
+                        (search "http-backend-async io" (stack-concurrency:thread-name th))))
+                 (stack-concurrency:all-threads)))
 
 (defmacro with-no-bound-loop ((http-backend-var) &body body)
   "A test event backend as *EVENT-BACKEND-MAKER*, no loop bound: blocking
@@ -158,7 +158,7 @@
    backend, and no loop bound (specials are per thread)."
   (let ((maker *event-backend-maker*)
         (hb *http-backend*))
-    (bt:make-thread
+    (stack-concurrency:make-thread
      (lambda ()
        (let ((*event-backend-maker* maker)
              (*http-backend* hb)

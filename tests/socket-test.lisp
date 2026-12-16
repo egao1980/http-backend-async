@@ -61,9 +61,9 @@ answers T. → NIL when connected, else the condition."
                                                       :element-type '(unsigned-byte 8)))
          (port (usocket:get-local-port server))
          (stop nil)
-         (lock (bt:make-lock))
+         (lock (stack-concurrency:make-lock))
          (failures '())
-         (acceptor (bt:make-thread
+         (acceptor (stack-concurrency:make-thread
                     (lambda ()
                       (loop until stop
                             do (when (usocket:wait-for-input server :timeout 0.05
@@ -72,7 +72,7 @@ answers T. → NIL when connected, else the condition."
                                    ;; closed at once: no unread data, so the client sees a FIN, not a reset
                                    (when s (usocket:socket-close s))))))
                     :name "141 acceptor"))
-         (garbage (bt:make-thread
+         (garbage (stack-concurrency:make-thread
                    (lambda ()
                      (loop until stop
                            do (let ((l '()))
@@ -80,18 +80,18 @@ answers T. → NIL when connected, else the condition."
                                 (length l))))
                    :name "141 garbage")))
     (unwind-protect
-         (mapc #'bt:join-thread
+         (mapc #'stack-concurrency:join-thread
                (loop repeat 8
-                     collect (bt:make-thread
+                     collect (stack-concurrency:make-thread
                               (lambda ()
                                 (dotimes (i 200)
                                   (let ((e (%connect-and-finish port)))
                                     (when e
-                                      (bt:with-lock-held (lock)
+                                      (stack-concurrency:with-lock (lock)
                                         (push (princ-to-string e) failures)))))))))
       (setf stop t)
-      (bt:join-thread acceptor)
-      (bt:join-thread garbage)
+      (stack-concurrency:join-thread acceptor)
+      (stack-concurrency:join-thread garbage)
       (usocket:socket-close server))
     (ok (null failures)
         (format nil "~D of 1600 connects failed~@[, first: ~A~]"

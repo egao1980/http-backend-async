@@ -27,6 +27,29 @@
     (ok (fake-conn-closed evicted))
     (pool-clear pool)))
 
+(deftest lru-pool-stale-entry-notifies-before-discard
+  (let ((pool (make-lru-connection-pool :max-size 3))
+        (live (make-instance 'fake-conn))
+        (stale (make-instance 'fake-conn))
+        (other (make-instance 'fake-conn))
+        (seen nil)
+        (reentered nil))
+    (flet ((record-eviction (conn)
+             (push (list conn (fake-conn-closed conn)) seen)
+             (setf reentered (pool-acquire pool "other"))))
+      (pool-release pool "other" other)
+      (pool-release pool "k" live :on-evict #'record-eviction)
+      (pool-release pool "k" stale :on-evict #'record-eviction)
+      (setf (fake-conn-alive stale) nil)
+      (ok (eq live (pool-acquire pool "k")))
+      (ok (eq other reentered))
+      (ok (fake-conn-closed stale))
+      (ok (equal (list (list stale nil)) seen))
+      (pool-release pool "k" live :on-evict #'record-eviction)
+      (pool-clear pool)
+      (pool-clear pool)
+      (ok (equal (list (list live nil) (list stale nil)) seen)))))
+
 (deftest constructor-registers-default
   (ok (functionp http-protocol:*connection-pool-constructor*))
   (let ((http-protocol:*default-connection-pool* nil))
@@ -164,7 +187,7 @@
                (status nil)
                (returned nil)
                ;; a guard thread, so no timer of ours keeps the loop alive
-               (guard (bt:make-thread
+               (guard (stack-concurrency:make-thread
                        (lambda ()
                          (loop repeat 100 until returned do (sleep 0.1))
                          (unless returned
@@ -176,7 +199,7 @@
                             (lambda (r) (setf status (response-status r))))
           (event-protocol:run eb el :stop-when-idle t)
           (setf returned t)
-          (bt:join-thread guard)
+          (stack-concurrency:join-thread guard)
           (let ((secs (%elapsed-since start)))
             (ok (eql 200 status))
             (ok (< secs 5) (format nil "RUN returned after ~,1F s" secs)))

@@ -24,8 +24,8 @@
                  (push (cons i (%gate-seconds origin)) (gate-origin-sent origin))
                  ;; the last chunk only ends the encoding: no event to ack
                  (when more
-                   (unless (bt:wait-on-semaphore (gate-origin-gate origin)
-                                                 :timeout gate-timeout)
+                   (unless (stack-concurrency:wait-on-semaphore (gate-origin-gate origin)
+                                                                :timeout gate-timeout)
                      (incf (gate-origin-stalls origin))))
               finally (%gate-write stream (format nil "0~C~C~C~C"
                                                   #\Return #\Newline #\Return #\Newline)))
@@ -40,7 +40,7 @@
                                                       :element-type '(unsigned-byte 8)))
          (port (usocket:get-local-port server))
          (thread
-           (bt:make-thread
+           (stack-concurrency:make-thread
             (lambda ()
               (handler-case
                   (let ((c (usocket:socket-accept server
@@ -53,10 +53,10 @@
     (setf (gate-origin-url origin) (format nil "http://127.0.0.1:~D/sse" port))
     (unwind-protect (funcall fn origin)
       ;; an unacked gate times out in 3 s; then the thread ends
-      (%wait-until (lambda () (not (bt:thread-alive-p thread))) 15)
+      (%wait-until (lambda () (not (stack-concurrency:thread-alive-p thread))) 15)
       (ignore-errors (usocket:socket-close server))
-      (when (bt:thread-alive-p thread)
-        (ignore-errors (bt:destroy-thread thread))))))
+      (when (stack-concurrency:thread-alive-p thread)
+        (ignore-errors (stack-concurrency:destroy-thread thread))))))
 
 (deftest-parametrize encoded-sse-delivers-each-event-before-the-next-is-sent
     ((coding fixture)
@@ -79,7 +79,7 @@
                       while line
                       when (plusp (length line))
                         do (push (cons line (%gate-seconds origin)) seen)
-                           (bt:signal-semaphore (gate-origin-gate origin)))
+                           (stack-concurrency:signal-semaphore (gate-origin-gate origin)))
              (close (response-body res))))
          (setf seen (nreverse seen))
          (ok (equal events (mapcar #'car seen))
@@ -124,7 +124,7 @@
      ("br"))
   "Live: httpbingo /drip with a compressed body sends an octet about every
    1.5 s; each arrives on its own. Gate with HTTP_ASYNC_H2_LIVE=1."
-  (if (not (equal (uiop:getenv "HTTP_ASYNC_H2_LIVE") "1"))
+  (if (not (equal (process-protocol:environment-variable "HTTP_ASYNC_H2_LIVE") "1"))
       (skip "set HTTP_ASYNC_H2_LIVE=1")
       (with-async-test (eb el hb)
         (declare (ignore eb el hb))

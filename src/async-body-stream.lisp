@@ -13,8 +13,8 @@
 
 (defclass async-body-input-stream
     (trivial-gray-streams:fundamental-binary-input-stream)
-  ((lock :initform (bt:make-lock "async-body") :reader async-body-lock)
-   (cv :initform (bt:make-condition-variable :name "async-body")
+  ((lock :initform (stack-concurrency:make-lock :name "async-body") :reader async-body-lock)
+   (cv :initform (stack-concurrency:make-condition-variable :name "async-body")
        :reader async-body-cv)
    (chunks :initform (list) :accessor async-body-chunks
            :documentation "List of octet vectors; car is head.")
@@ -60,7 +60,7 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
   (when (>= start end)
     (return-from async-body-feed t))
   (let ((piece (subseq octets start end)))
-    (bt:with-lock-held ((async-body-lock s))
+    (stack-concurrency:with-lock ((async-body-lock s))
       (unless (async-body-open-p s)
         (return-from async-body-feed nil))
       (when (async-body-error s)
@@ -69,7 +69,7 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
       (incf (async-body-buffered s) (length piece))
       (when (>= (async-body-buffered s) (async-body-limit s))
         (setf (async-body-wants-space-p s) t))
-      (bt:condition-notify (async-body-cv s)))
+      (stack-concurrency:condition-notify (async-body-cv s)))
     t))
 
 (defun %async-body-take-finish (s)
@@ -87,30 +87,30 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
 (defun async-body-watch-finish (s thunk)
   "Run THUNK once when S finishes (EOF, error or CLOSE). Returns T when it is
    registered, NIL when S has already finished (THUNK is then not run)."
-  (bt:with-lock-held ((async-body-lock s))
+  (stack-concurrency:with-lock ((async-body-lock s))
     (unless (async-body-finished-p s)
       (setf (async-body-on-finish s) thunk)
       t)))
 
 (defun async-body-eof (s)
   (%async-body-run-finish
-   (bt:with-lock-held ((async-body-lock s))
+   (stack-concurrency:with-lock ((async-body-lock s))
      (setf (async-body-eof-p s) t)
-     (bt:condition-notify (async-body-cv s))
+     (stack-concurrency:condition-notify (async-body-cv s))
      (%async-body-take-finish s))))
 
 (defun async-body-fail (s condition)
   (%async-body-run-finish
-   (bt:with-lock-held ((async-body-lock s))
+   (stack-concurrency:with-lock ((async-body-lock s))
      (setf (async-body-error s) condition
            (async-body-eof-p s) t)
-     (bt:condition-notify (async-body-cv s))
+     (stack-concurrency:condition-notify (async-body-cv s))
      (%async-body-take-finish s))))
 
 (defun async-body-abort (s condition)
   "Fail S with CONDITION unless it already ended: a body that reached EOF keeps
    its queued octets for the reader."
-  (unless (bt:with-lock-held ((async-body-lock s))
+  (unless (stack-concurrency:with-lock ((async-body-lock s))
             (async-body-eof-p s))
     (async-body-fail s condition)))
 
@@ -120,7 +120,7 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
                   (async-body-eof-p s)
                   (async-body-error s)
                   (not (async-body-open-p s)))
-        do (bt:condition-wait (async-body-cv s) (async-body-lock s))))
+        do (stack-concurrency:condition-wait (async-body-cv s) (async-body-lock s))))
 
 (defun %async-body-take-space (s)
   "Lock held. When a feed filled the queue and it is now below LIMIT, clear
@@ -152,7 +152,7 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
   (unless (typep condition 'tls-ragged-eof-error)
     (error condition))
   (when (%signal-ragged-eof condition)
-    (bt:with-lock-held ((async-body-lock s))
+    (stack-concurrency:with-lock ((async-body-lock s))
       (when (eq (async-body-error s) condition)
         (setf (async-body-error s) nil)))
     t))
@@ -161,7 +161,7 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
   (let ((space nil)
         (err nil)
         (result :eof))
-    (bt:with-lock-held ((async-body-lock s))
+    (stack-concurrency:with-lock ((async-body-lock s))
       (%async-body-wait s)
       (setf err (%async-body-pending-error s))
       (let ((chunks (async-body-chunks s)))
@@ -208,7 +208,7 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
           do (let ((space nil)
                    (err nil)
                    (before pos))
-               (bt:with-lock-held ((async-body-lock s))
+               (stack-concurrency:with-lock ((async-body-lock s))
                  (%async-body-wait s)
                  (setf err (%async-body-pending-error s))
                  (unless err
@@ -224,7 +224,7 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
     pos))
 
 (defmethod trivial-gray-streams:stream-listen ((s async-body-input-stream))
-  (bt:with-lock-held ((async-body-lock s))
+  (stack-concurrency:with-lock ((async-body-lock s))
     (and (async-body-open-p s)
          (not (null (async-body-chunks s))))))
 
@@ -235,7 +235,7 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
   (let ((pos 0)
         (err nil)
         (space nil))
-    (bt:with-lock-held ((async-body-lock s))
+    (stack-concurrency:with-lock ((async-body-lock s))
       (%async-body-wait s)
       (setf err (%async-body-pending-error s))
       (unless err
@@ -255,11 +255,11 @@ thread that ended it. See ASYNC-BODY-WATCH-FINISH.")))
 (defmethod close ((s async-body-input-stream) &key abort)
   (declare (ignore abort))
   (%async-body-run-finish
-   (bt:with-lock-held ((async-body-lock s))
+   (stack-concurrency:with-lock ((async-body-lock s))
      (setf (async-body-open-p s) nil
            (async-body-chunks s) nil
            (async-body-buffered s) 0
            (async-body-eof-p s) t)
-     (bt:condition-notify (async-body-cv s))
+     (stack-concurrency:condition-notify (async-body-cv s))
      (%async-body-take-finish s)))
   (call-next-method))

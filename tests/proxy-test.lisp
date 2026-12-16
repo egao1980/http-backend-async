@@ -15,6 +15,13 @@
     (ok (search "Proxy-Authorization: Basic " text))
     (ok (string= auth (proxy-authorization-value "u" "p")))))
 
+(deftest connect-framing-ignores-default-encoding
+  (let* ((babel:*default-character-encoding* :utf-16le)
+         (request (build-connect-request-octets "example.com" 443))
+         (end (length request)))
+    (ok (equalp #(13 10 13 10) (subseq request (- end 4))))
+    (ok (not (find 0 request)))))
+
 (deftest connect-response-ok
   (let ((ok (babel:string-to-octets
              (format nil "HTTP/1.1 200 Connection Established~C~C~C~C"
@@ -67,16 +74,15 @@ does not wipe a just-set value when both casings appear."
   (dolist (b bindings)
     (destructuring-bind (name value) b
       (unless value
-        #+sbcl (sb-posix:unsetenv name)
-        #-sbcl (setf (uiop:getenv name) ""))))
+        (process-protocol:unset-environment-variable name))))
   (dolist (b bindings)
     (destructuring-bind (name value) b
       (when value
-        (setf (uiop:getenv name) value)))))
+        (setf (process-protocol:environment-variable name) value)))))
 
 (defun %call-with-env (bindings thunk)
   (let ((saved (mapcar (lambda (b)
-                         (list (first b) (uiop:getenv (first b))))
+                         (list (first b) (process-protocol:environment-variable (first b))))
                        bindings)))
     (unwind-protect
          (progn

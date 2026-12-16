@@ -728,15 +728,15 @@
   (ensure-fast-websocket)
   (ignore-errors (%ensure-h2-ws-stream-class)) ; connect-async reports a missing one
   (let* ((worker (%group-take-worker group))
-         (lock (bt:make-lock "async-ws-connect"))
-         (cv (bt:make-condition-variable :name "async-ws-connect"))
+         (lock (stack-concurrency:make-lock :name "async-ws-connect"))
+         (cv (stack-concurrency:make-condition-variable :name "async-ws-connect"))
          (result nil) (err nil) (done nil))
     (multiple-value-bind (syms vals) (%capture-specials)
       (flet ((deliver (c e)
-               (bt:with-lock-held (lock)
+               (stack-concurrency:with-lock (lock)
                  (unless done
                    (setf result c err e done t)
-                   (bt:condition-notify cv)))))
+                   (stack-concurrency:condition-notify cv)))))
         (%worker-submit
          worker
          (lambda ()
@@ -747,9 +747,9 @@
                                 :callback (lambda (c) (deliver c nil))
                                 :error-callback (lambda (e) (deliver nil e)))
                (error (e) (deliver nil e))))))
-        (bt:with-lock-held (lock)
+        (stack-concurrency:with-lock (lock)
           (loop until done
-                do (bt:condition-wait cv lock :timeout 1)
+                do (stack-concurrency:condition-wait cv lock :timeout 1)
                    (unless (or done (%worker-alive-p worker))
                      (setf err (make-condition 'io-loop-error) done t))))
         (when err (error err))
@@ -772,12 +772,12 @@
   (when thread
     (let ((end (+ (get-internal-real-time)
                   (* *pump-stop-timeout* internal-time-units-per-second))))
-      (loop while (and (bt:thread-alive-p thread)
+      (loop while (and (stack-concurrency:thread-alive-p thread)
                        (< (get-internal-real-time) end))
             do (sleep 0.01))
-      (when (bt:thread-alive-p thread)
+      (when (stack-concurrency:thread-alive-p thread)
         (warn "http-backend-async: loop pump ~A did not stop within ~D s"
-              (bt:thread-name thread) *pump-stop-timeout*)))))
+              (stack-concurrency:thread-name thread) *pump-stop-timeout*)))))
 
 (defmethod connect ((backend async-backend) client url &key transport)
   "Await CONNECT-ASYNC. Without a loop bound by the caller the connection
@@ -796,8 +796,8 @@
       (let ((result nil)
             (err nil)
             (done nil)
-            (lock (bt:make-lock "async-ws-connect"))
-            (cv (bt:make-condition-variable :name "async-ws-connect"))
+            (lock (stack-concurrency:make-lock :name "async-ws-connect"))
+            (cv (stack-concurrency:make-condition-variable :name "async-ws-connect"))
             (owns-loop (not had-context)))
         (with-event-backend (event-backend)
           (with-event-loop-var (event-loop)
@@ -806,19 +806,19 @@
              :transport transport
              :callback
              (lambda (c)
-               (bt:with-lock-held (lock)
+               (stack-concurrency:with-lock (lock)
                  (setf result c
                        (async-ws-owns-loop-p c) owns-loop
                        done t)
-                 (bt:condition-notify cv)))
+                 (stack-concurrency:condition-notify cv)))
              :error-callback
              (lambda (e)
-               (bt:with-lock-held (lock)
+               (stack-concurrency:with-lock (lock)
                  (setf err e done t)
-                 (bt:condition-notify cv))))
+                 (stack-concurrency:condition-notify cv))))
             (let ((pump
                     (when owns-loop
-                      (bt:make-thread
+                      (stack-concurrency:make-thread
                        (lambda ()
                          (with-event-backend (event-backend)
                            (with-event-loop-var (event-loop)

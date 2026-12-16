@@ -23,13 +23,13 @@
   (url nil))    ; the URL the fixture answered as, or NIL when it names none
 
 (defstruct (%hop-log (:conc-name %log-))
-  (lock (bt:make-lock "proxy-redirect-hops"))
+  (lock (stack-concurrency:make-lock :name "proxy-redirect-hops"))
   (hops '())    ; newest first
   (errors '()))
 
 (defun %log-push (log item)
   "Record ITEM, a %HOP or a condition, in LOG."
-  (bt:with-lock-held ((%log-lock log))
+  (stack-concurrency:with-lock ((%log-lock log))
     (if (typep item '%hop)
         (push item (%log-hops log))
         (push (princ-to-string item) (%log-errors log)))))
@@ -123,7 +123,7 @@
                                           :element-type '(unsigned-byte 8)))
          (proxy (make-%fixture-proxy :kind kind :listener listener)))
     (setf (%fp-thread proxy)
-          (bt:make-thread
+          (stack-concurrency:make-thread
            (lambda ()
              (loop until (%fp-stop proxy)
                    do (let ((conn nil))
@@ -134,7 +134,7 @@
                                    (setf conn (usocket:socket-accept
                                                listener :element-type '(unsigned-byte 8)))
                                    (ignore-errors
-                                    (setf (usocket:socket-option conn :receive-timeout) 10))
+                                     (setf (usocket:socket-option conn :receive-timeout) 10))
                                    (%serve-proxied-hop kind (usocket:socket-stream conn)
                                                        routes log))
                                (error (e) (%log-push log e)))
@@ -147,11 +147,11 @@
   (setf (%fp-stop proxy) t)
   (let ((deadline (+ (get-internal-real-time)
                      (* seconds internal-time-units-per-second))))
-    (loop while (and (bt:thread-alive-p (%fp-thread proxy))
+    (loop while (and (stack-concurrency:thread-alive-p (%fp-thread proxy))
                      (< (get-internal-real-time) deadline))
           do (sleep 0.02)))
-  (when (bt:thread-alive-p (%fp-thread proxy))
-    (ignore-errors (bt:destroy-thread (%fp-thread proxy))))
+  (when (stack-concurrency:thread-alive-p (%fp-thread proxy))
+    (ignore-errors (stack-concurrency:destroy-thread (%fp-thread proxy))))
   (ignore-errors (usocket:socket-close (%fp-listener proxy))))
 
 (defun %fixture-proxy-url (proxy)

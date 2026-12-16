@@ -15,8 +15,8 @@
                   :initial-contents '(#x05 #x01 #x00))))
 
 (defun socks5-userpass-request (username password)
-  (let* ((u (babel:string-to-octets (or username "") :encoding :utf-8))
-         (p (babel:string-to-octets (or password "") :encoding :utf-8))
+  (let* ((u (encoding-protocol:encode-to-octets (or username "") :encoding :utf-8))
+         (p (encoding-protocol:encode-to-octets (or password "") :encoding :utf-8))
          (ul (length u))
          (pl (length p)))
     (when (or (> ul 255) (> pl 255))
@@ -56,7 +56,7 @@
     out))
 
 (defun %socks5-connect-domain (host hi lo)
-  (let* ((name (babel:string-to-octets host :encoding :utf-8))
+  (let* ((name (encoding-protocol:encode-to-octets host :encoding :utf-8))
          (n (length name)))
     (when (> n 255)
       (%socks-fail "SOCKS5 hostname too long"))

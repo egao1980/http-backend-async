@@ -36,27 +36,27 @@
   (let* ((server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t
                                                       :element-type '(unsigned-byte 8)))
          (port (usocket:get-local-port server))
-         (lock (bt:make-lock "raw-origin"))
+         (lock (stack-concurrency:make-lock :name "raw-origin"))
          (threads '())
          (acceptor
-           (bt:make-thread
+           (stack-concurrency:make-thread
             (lambda ()
               (loop
                 (let ((c (handler-case (usocket:socket-accept server
                                                               :element-type '(unsigned-byte 8))
                            (error () (return)))))
-                  (bt:with-lock-held (lock)
-                    (push (bt:make-thread
+                  (stack-concurrency:with-lock (lock)
+                    (push (stack-concurrency:make-thread
                            (lambda ()
                              (unwind-protect
                                   (ignore-errors
-                                   (let* ((s (usocket:socket-stream c))
-                                          (line (%read-request-head s)))
-                                     (when line
-                                       (loop for (part . more) on (funcall responder line)
-                                             do (write-sequence (%octets part) s)
-                                                (force-output s)
-                                                (when more (sleep gap))))))
+                                    (let* ((s (usocket:socket-stream c))
+                                           (line (%read-request-head s)))
+                                      (when line
+                                        (loop for (part . more) on (funcall responder line)
+                                              do (write-sequence (%octets part) s)
+                                                 (force-output s)
+                                                 (when more (sleep gap))))))
                                (ignore-errors (usocket:socket-close c))))
                            :name "raw-origin-conn")
                           threads)))))
@@ -64,10 +64,10 @@
     (unwind-protect
          (funcall fn (format nil "http://127.0.0.1:~D" port))
       (ignore-errors (usocket:socket-close server))
-      (when (bt:thread-alive-p acceptor)
+      (when (stack-concurrency:thread-alive-p acceptor)
         ;; Closing the listener does not wake a blocked accept() on Linux.
-        (ignore-errors (bt:destroy-thread acceptor)))
-      (dolist (th (bt:with-lock-held (lock) threads))
+        (ignore-errors (stack-concurrency:destroy-thread acceptor)))
+      (dolist (th (stack-concurrency:with-lock (lock) threads))
         (%join-or-destroy th)))))
 
 (defmacro with-raw-origin ((url-var responder &rest options) &body body)

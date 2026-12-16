@@ -137,4 +137,4 @@
             (ok (and conn (not (http-backend-async::async-conn-https-p conn)))
                 "the pooled connection is the http:// origin's")
             (pool-clear pool))))
-      (bt:join-thread thread))))
+      (stack-concurrency:join-thread thread))))

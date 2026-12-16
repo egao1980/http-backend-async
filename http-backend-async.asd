@@ -1,17 +1,21 @@
 (defsystem "http-backend-async"
-  :version "0.6.8"
+  :version "0.6.9"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "http-protocol" "0.7.0")
+  :depends-on ((:version "http-protocol" "0.7.3")
                (:version "event-protocol" "0.4.0")
                "ws-protocol"
                (:version "http-encoding-chipz" "0.1.2")
                "quri"
                "fast-http"
-               "babel"
+               "encoding-protocol"
+               "sysinfo-protocol"
+               (:feature :darwin "sysinfo-backend-darwin")
+               (:feature :linux "sysinfo-backend-linux")
+               (:feature :windows "sysinfo-backend-windows")
                "alexandria"
-               "bordeaux-threads"
+               (:version "concurrency-protocol" "0.1.0")
                "trivial-gray-streams"
                "trivial-garbage"
                "cffi"
@@ -30,8 +34,8 @@
   :properties
   (:cl-repo
    (:ci (:with ("http2" "fast-websocket")
-         ;; The event backend is a matrix choice: a local `cl-repo test`
-         ;; installs and loads the same one CI does.
+               ;; The event backend is a matrix choice: a local `cl-repo test`
+               ;; installs and loads the same one CI does.
          :env (("HTTP_ASYNC_EVENT_BACKEND" :default "libuv"
                 :install t :load-before-test t
                 :systems (("libuv" "event-backend-libuv")
@@ -59,7 +63,7 @@
   :in-order-to ((test-op (test-op "http-backend-async/tests"))))
 
 (defsystem "http-backend-async/tests"
-  :depends-on ("http-backend-async" "rove" "bordeaux-threads" "usocket" "ws-protocol"
+  :depends-on ("http-backend-async" "rove" "babel" "concurrency-protocol" "usocket" "ws-protocol"
                "trivial-gray-streams"
                ;; encoded-stream-test: br next to gzip, and the flushed fixtures
                "http-encoding-brotli" "compression-protocol/testing"
@@ -69,7 +73,7 @@
                "http2/client" "fast-websocket"
                "http2/server/threaded"
                ;; image-dump-test: child Lisps
-               "process-protocol"
+               (:version "process-protocol" "0.5.0")
                "process-backend-uiop")
   :pathname "tests"
   :serial t
@@ -108,5 +112,5 @@
                (:file "image-dump-test")
                (:file "live-test"))
   :perform (test-op (o c)
-             (unless (symbol-call :rove :run c)
-               (error "tests failed for ~A" (component-name c)))))
+                    (unless (symbol-call :rove :run c)
+                      (error "tests failed for ~A" (component-name c)))))

@@ -102,13 +102,13 @@
 (defvar *pool-tags* (trivial-garbage:make-weak-hash-table :test 'eq :weakness :key)
   "TLS-CONTEXT / TLS-PEER-CHECK / CONNECT-TO object → its pool tag.")
 (defvar *pool-tag-counter* 0)
-(defvar *pool-tag-lock* (bt:make-lock "http-backend-async pool tags"))
+(defvar *pool-tag-guard* (stack-concurrency:make-lock :name "http-backend-async pool tags"))
 
 (defun %objects-pool-tag (objects)
   "\"\" for no OBJECTS, else a suffix naming each of them (by identity)."
   (if (null objects)
       ""
-      (bt:with-lock-held (*pool-tag-lock*)
+      (stack-concurrency:with-lock (*pool-tag-guard*)
         (format nil "~{|tls~D~}"
                 (mapcar (lambda (o)
                           (or (gethash o *pool-tags*)
@@ -1733,9 +1733,7 @@ reader never waits on a request that no longer runs.")
                                            'http-connection-error
                                            :message
                                            (format nil "proxy CONNECT failed: ~A"
-                                                   (babel:octets-to-string
-                                                    connect-in :end (min hend 120)
-                                                    :encoding :utf-8 :errorp nil))))))
+                                                   (encoding-protocol:decode-utf-8-lenient connect-in :end (min hend 120)))))))
                                 (begin-origin-io))))))
                      (http-error (e) (fail e))
                      (error (e)
@@ -1910,9 +1908,7 @@ reader never waits on a request that no longer runs.")
                                            :message
                                            (format nil "response parse failed (pooled=~A n=~D): ~A; bytes: ~S"
                                                    from-pool-p n e
-                                                   (babel:octets-to-string
-                                                    recv-buf :end (min n 160)
-                                                    :encoding :utf-8 :errorp nil)))))
+                                                   (encoding-protocol:decode-utf-8-lenient recv-buf :end (min n 160))))))
                             (finish-response)
                             (return))
                           (when read-paused-p
