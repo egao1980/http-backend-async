@@ -108,7 +108,7 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
 ;;; holds muxes with a free stream). Event loops may run on several threads.
 
 (defvar *h2-full-muxes* (make-hash-table :test #'equal))
-(defvar *h2-full-muxes-lock* (bt:make-lock "h2-full-muxes"))
+(defvar *h2-full-muxes-guard* (stack-concurrency:make-lock :name "h2-full-muxes"))
 
 (defun %h2-track-full (mux)
   "Record MUX under its key while it is open, pooled and full; forget it otherwise."
@@ -117,7 +117,7 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
                    (h2-mux-usable-p mux)
                    (not (h2-mux-has-capacity-p mux)))))
     (when key
-      (bt:with-lock-held (*h2-full-muxes-lock*)
+      (stack-concurrency:with-lock (*h2-full-muxes-guard*)
         (let ((muxes (remove mux (gethash key *h2-full-muxes*))))
           (when full (push mux muxes))
           (if muxes
@@ -128,7 +128,7 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
   "A full, usable mux of POOL under h2 KEY on EVENT-LOOP with room in its wait
    queue (the shortest queue), or NIL."
   (let ((candidates
-          (bt:with-lock-held (*h2-full-muxes-lock*)
+          (stack-concurrency:with-lock (*h2-full-muxes-guard*)
             (copy-list (gethash key *h2-full-muxes*)))))
     (loop with best = nil
           for mux in candidates

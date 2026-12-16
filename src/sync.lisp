@@ -32,7 +32,7 @@
              (when total-timer
                (ignore-errors (cancel event-backend total-timer)))
              (ignore-errors (close-event-loop event-backend event-loop)))))
-    (bt:make-thread #'pump :name "http-backend-async stream pump")))
+    (stack-concurrency:make-thread #'pump :name "http-backend-async stream pump")))
 
 (defun %stream-pump-p (event-backend event-loop)
   "T when this backend can hand its loop to a pump thread (WAKE-CALL)."

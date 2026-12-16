@@ -520,7 +520,7 @@
     (values status hdrs
             (if (typep body '(vector (unsigned-byte 8)))
                 body
-                (babel:string-to-octets (princ-to-string body) :encoding :utf-8)))))
+                (encoding-protocol:encode-to-octets (princ-to-string body) :encoding :utf-8)))))
 
 (defun h2-streaming-status-headers (h2-stream)
   "→ (values status headers-ht) from the first HEADERS block (not trailers)."

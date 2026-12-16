@@ -320,7 +320,7 @@ its connect timeout keep running (#139); without it, it blocks the caller."
              usock)))
     (if on-async
         (progn
-          (bt:make-thread
+          (stack-concurrency:make-thread
            (lambda ()
              (multiple-value-bind (usock condition)
                  (handler-case (values (connect) nil)

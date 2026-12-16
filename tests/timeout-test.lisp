@@ -48,14 +48,14 @@
                                                       :element-type '(unsigned-byte 8)))
          (port (usocket:get-local-port server))
          (thread
-           (bt:make-thread
+           (stack-concurrency:make-thread
             (lambda ()
               (loop
                 (handler-case
                     (let ((c (usocket:socket-accept server
                                                     :element-type '(unsigned-byte 8))))
                       (incf *drip-accepts*)
-                      (bt:make-thread
+                      (stack-concurrency:make-thread
                        (lambda ()
                          (unwind-protect
                               (ignore-errors (%drip-serve (usocket:socket-stream c) script))
@@ -65,8 +65,8 @@
             :name "drip-origin")))
     (unwind-protect (funcall fn (format nil "http://127.0.0.1:~D/drip" port))
       (ignore-errors (usocket:socket-close server))
-      (when (bt:thread-alive-p thread)
-        (ignore-errors (bt:destroy-thread thread))))))
+      (when (stack-concurrency:thread-alive-p thread)
+        (ignore-errors (stack-concurrency:destroy-thread thread))))))
 
 (defmacro with-drip-origin ((url-var script) &body body)
   `(call-with-drip-origin ,script (lambda (,url-var) ,@body)))
@@ -205,21 +205,21 @@
   "T when a connect to HOST:PORT is still unanswered after half a second.
    The probe runs on its own thread: a silent connect there ends when the OS
    gives up, or with a reset once the listener closes."
-  (let* ((lock (bt:make-lock))
+  (let* ((lock (stack-concurrency:make-lock))
          (done nil)
          (sock nil))
-    (bt:make-thread
+    (stack-concurrency:make-thread
      (lambda ()
        (let ((s (ignore-errors
                   (usocket:socket-connect host port
                                           :element-type '(unsigned-byte 8)))))
-         (bt:with-lock-held (lock)
+         (stack-concurrency:with-lock (lock)
            (if (eq done :abandoned)
                (when s (usocket:socket-close s))
                (setf sock s done t)))))
      :name "silent-endpoint probe")
     (sleep 0.5)
-    (bt:with-lock-held (lock)
+    (stack-concurrency:with-lock (lock)
       (if done
           (values nil sock)
           (progn (setf done :abandoned) (values t nil))))))

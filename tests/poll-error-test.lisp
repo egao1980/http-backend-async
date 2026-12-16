@@ -98,23 +98,23 @@
          (port (usocket:get-local-port server)))
     (values
      port
-     (bt:make-thread
+     (stack-concurrency:make-thread
       (lambda ()
         (ignore-errors
-         (let* ((client (usocket:socket-accept server
-                                               :element-type '(unsigned-byte 8)))
-                (stream (usocket:socket-stream client)))
-           (loop for line = (%read-line-octets stream)
-                 until (or (null line) (string= line (format nil "~C~C" #\Return #\Newline))))
-           (write-sequence
-            (babel:string-to-octets
-             (format nil "HTTP/1.1 200 OK~C~CContent-Length: 1000~C~C~C~Cpartial"
-                     #\Return #\Newline #\Return #\Newline #\Return #\Newline))
-            stream)
-           (force-output stream)
-           (sleep 0.2)
-           (%set-linger-zero client)
-           (usocket:socket-close client))))
+          (let* ((client (usocket:socket-accept server
+                                                :element-type '(unsigned-byte 8)))
+                 (stream (usocket:socket-stream client)))
+            (loop for line = (%read-line-octets stream)
+                  until (or (null line) (string= line (format nil "~C~C" #\Return #\Newline))))
+            (write-sequence
+             (babel:string-to-octets
+              (format nil "HTTP/1.1 200 OK~C~CContent-Length: 1000~C~C~C~Cpartial"
+                      #\Return #\Newline #\Return #\Newline #\Return #\Newline))
+             stream)
+            (force-output stream)
+            (sleep 0.2)
+            (%set-linger-zero client)
+            (usocket:socket-close client))))
       :name "http-backend-async-reset-origin")
      server)))
 
@@ -131,4 +131,4 @@
              (ok (not (typep c 'http-timeout-error)))
              (ok (< seconds 5))))
       (ignore-errors (usocket:socket-close server))
-      (ignore-errors (bt:join-thread thread)))))
+      (ignore-errors (stack-concurrency:join-thread thread)))))

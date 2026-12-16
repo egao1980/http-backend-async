@@ -4,12 +4,12 @@
 ;;; Skip when HTTP_ASYNC_LIVE=0 or the network/origin is unreachable.
 
 (defun %live-enabled-p ()
-  (let ((v (uiop:getenv "HTTP_ASYNC_LIVE")))
+  (let ((v (process-protocol:environment-variable "HTTP_ASYNC_LIVE")))
     (not (member v '("0" "false" "no" "off") :test #'string-equal))))
 
 (defun %live-url (path)
   (concatenate 'string
-               (or (uiop:getenv "HTTP_ASYNC_LIVE_BASE") "https://httpbin.org")
+               (or (process-protocol:environment-variable "HTTP_ASYNC_LIVE_BASE") "https://httpbin.org")
                path))
 
 (defmacro with-live ((eb el) &body body)
@@ -94,7 +94,7 @@
       (skip "http-encoding-brotli not available (like requests without brotli pkg)"))
     (unless (content-coding-supported-p :br)
       (skip "br coding not registered"))
-    (let* ((url (or (uiop:getenv "HTTP_ASYNC_LIVE_BR_URL")
+    (let* ((url (or (process-protocol:environment-variable "HTTP_ASYNC_LIVE_BR_URL")
                     "https://www.cloudflare.com/"))
            (res (%await-promise
                  (get-async url :accept-encoding '(:br) :timeout 20.0)

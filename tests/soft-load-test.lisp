@@ -8,29 +8,29 @@
   #+sbcl
   (let ((inside (make-hash-table :test #'eq)) ; thread → nesting depth
         (peak 0) (loads 0)
-        (lock (bt:make-lock "soft-load-test")))
+        (lock (stack-concurrency:make-lock :name "soft-load-test")))
     (flet ((counting (f &rest args)
-             (let ((me (bt:current-thread)))
-               (bt:with-lock-held (lock)
+             (let ((me (stack-concurrency:current-thread)))
+               (stack-concurrency:with-lock (lock)
                  (incf (gethash me inside 0))
                  (setf peak (max peak (hash-table-count inside))))
                (unwind-protect
                     (progn (sleep 0.005) (apply f args))
-                 (bt:with-lock-held (lock)
+                 (stack-concurrency:with-lock (lock)
                    (when (zerop (decf (gethash me inside)))
                      (remhash me inside)))))))
       (sb-int:encapsulate 'asdf:component-loaded-p 'soft-load-test #'counting)
       (sb-int:encapsulate 'asdf:find-system 'soft-load-test #'counting)
       (sb-int:encapsulate 'http-backend-async::soft-load-system 'soft-load-test
                           (lambda (f &rest args)
-                            (bt:with-lock-held (lock) (incf loads))
+                            (stack-concurrency:with-lock (lock) (incf loads))
                             (apply f args)))
       ;; Global values: the threads do not see a LET binding.
       (setf http-backend-async::*fast-websocket-loaded* nil)
       (unwind-protect
            (let ((threads
                    (loop repeat 8
-                         collect (bt:make-thread
+                         collect (stack-concurrency:make-thread
                                   (lambda ()
                                     (http-backend-async::make-async-backend)
                                     (http-backend-async::ensure-fast-websocket)

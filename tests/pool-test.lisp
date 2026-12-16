@@ -187,7 +187,7 @@
                (status nil)
                (returned nil)
                ;; a guard thread, so no timer of ours keeps the loop alive
-               (guard (bt:make-thread
+               (guard (stack-concurrency:make-thread
                        (lambda ()
                          (loop repeat 100 until returned do (sleep 0.1))
                          (unless returned
@@ -199,7 +199,7 @@
                             (lambda (r) (setf status (response-status r))))
           (event-protocol:run eb el :stop-when-idle t)
           (setf returned t)
-          (bt:join-thread guard)
+          (stack-concurrency:join-thread guard)
           (let ((secs (%elapsed-since start)))
             (ok (eql 200 status))
             (ok (< secs 5) (format nil "RUN returned after ~,1F s" secs)))

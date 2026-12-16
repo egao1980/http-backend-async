@@ -155,7 +155,7 @@
 
 (deftest http2-live-want-stream
   "Live H2 :want-stream — gate with HTTP_ASYNC_H2_LIVE=1."
-  (if (not (uiop:getenv "HTTP_ASYNC_H2_LIVE"))
+  (if (not (process-protocol:environment-variable "HTTP_ASYNC_H2_LIVE"))
       (skip "HTTP_ASYNC_H2_LIVE unset")
       (with-async-test (eb el backend)
         (declare (ignore backend))
@@ -172,7 +172,7 @@
 (deftest http2-live-sequential-same-client
   "Two h2 GETs on one client/pool: the second must not replay HTTP/1.1 on a
    pooled ALPN=h2 socket (INVALID-VERSION on GOAWAY). HTTP_ASYNC_H2_LIVE=1."
-  (if (not (uiop:getenv "HTTP_ASYNC_H2_LIVE"))
+  (if (not (process-protocol:environment-variable "HTTP_ASYNC_H2_LIVE"))
       (skip "HTTP_ASYNC_H2_LIVE unset")
       (with-async-test (eb el backend)
         (let ((client (make-http-client backend :http-version :http/2 :verify t)))
@@ -188,7 +188,7 @@
 (deftest http2-live-concurrent-requests-multiplex
   "Concurrent h2 GETs on one client share a pooled connection, at most
    *H2-MAX-STREAMS-PER-CONNECTION* streams each. HTTP_ASYNC_H2_LIVE=1."
-  (if (not (uiop:getenv "HTTP_ASYNC_H2_LIVE"))
+  (if (not (process-protocol:environment-variable "HTTP_ASYNC_H2_LIVE"))
       (skip "HTTP_ASYNC_H2_LIVE unset")
       (with-async-test (eb el backend)
         (let* ((url "https://www.cloudflare.com/")
@@ -230,11 +230,11 @@
 #+ (or)
 (deftest http2-live-nghttp2
   "Live: requires network. Enable with HTTP_ASYNC_H2_LIVE."
-  (when (uiop:getenv "HTTP_ASYNC_H2_LIVE")
+  (when (process-protocol:environment-variable "HTTP_ASYNC_H2_LIVE")
     (with-async-test (eb el backend)
       (declare (ignore eb el))
       (let* ((client (make-http-client backend :http-version :http/2
-                                       :verify t))
+                                               :verify t))
              (req (make-http-request :url "https://www.cloudflare.com/"
                                      :http-version :auto
                                      :timeout 20.0))

@@ -27,12 +27,8 @@
 
 (defun %cpu-count ()
   "Online processors, or NIL when unknown."
-  (ignore-errors
-   (let ((n #+darwin (cffi:foreign-funcall "sysconf" :int 58 :long)  ; _SC_NPROCESSORS_ONLN
-            #+linux (cffi:foreign-funcall "sysconf" :int 84 :long)
-            #+(or windows win32) (parse-integer (uiop:getenv "NUMBER_OF_PROCESSORS"))
-            #-(or darwin linux windows win32) nil))
-     (and (integerp n) (plusp n) n))))
+  (let ((n (ignore-errors (sysinfo-protocol:cpu-count))))
+    (and (integerp n) (plusp n) n)))
 
 (defun default-io-threads ()
   "I/O threads per group when *IO-THREADS* is NIL: the processor count, at
@@ -84,8 +80,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (defclass async-io-group ()
-  ((lock :initform (bt2:make-lock :name "async-io-group") :reader io-group-lock)
-   (cv :initform (bt2:make-condition-variable :name "async-io-group")
+  ((lock :initform (stack-concurrency:make-lock :name "async-io-group") :reader io-group-lock)
+   (cv :initform (stack-concurrency:make-condition-variable :name "async-io-group")
        :reader io-group-cv)
    (name :initarg :name :initform "shared" :reader io-group-name)
    (shared-p :initarg :shared-p :initform nil :reader io-group-shared-p
@@ -168,7 +164,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
 
 (defun %worker-alive-p (worker)
   (let ((th (io-worker-thread worker)))
-    (and th (bt2:thread-alive-p th))))
+    (and th (stack-concurrency:thread-alive-p th))))
 
 (defun %io-worker-main (worker)
   "Body of an I/O thread: make the loop, report ready, run it until closed.
@@ -188,7 +184,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                ;; A backend without WAKE-CALL cannot take work from other
                ;; threads: this signals, and the group falls back.
                (event-protocol:wake-call eb el (lambda ()))
-               (bt2:with-lock-held (lock)
+               (stack-concurrency:with-lock (lock)
                  (incf (io-group-loops-created group))
                  (setf (io-worker-event-backend worker) eb
                        (io-worker-event-loop worker) el
@@ -197,7 +193,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                                                     :closing
                                                     :running)
                        phase :run)
-                 (bt2:condition-broadcast (io-group-cv group)))
+                 (stack-concurrency:condition-broadcast (io-group-cv group)))
                (with-event-backend (eb)
                  (with-event-loop-var (el)
                    (let ((*io-worker* worker))
@@ -217,7 +213,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                         (make-condition 'io-loop-error :cause cause)
                         (make-condition 'http-client-closed-error)))
          calls pools)
-    (bt2:with-lock-held ((io-group-lock group))
+    (stack-concurrency:with-lock ((io-group-lock group))
       (setf calls (io-worker-calls worker)
             pools (io-worker-pools worker)
             (io-worker-calls worker) '()
@@ -230,7 +226,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                                        (t :dead)))
       (when (eq phase :start)
         (setf (io-worker-start-error worker) cause))
-      (bt2:condition-broadcast (io-group-cv group)))
+      (stack-concurrency:condition-broadcast (io-group-cv group)))
     (dolist (call calls)
       (ignore-errors (%call-abandon-on-exit call condition)))
     ;; After an unwind out of RUN the native loop may be mid-iteration:
@@ -249,7 +245,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
          (lock (io-group-lock group))
          (deadline (+ (get-internal-real-time)
                       (* *io-group-start-timeout* internal-time-units-per-second))))
-    (bt2:with-lock-held (lock)
+    (stack-concurrency:with-lock (lock)
       (loop
         (when (io-group-closed-p group)
           (error 'http-client-closed-error))
@@ -268,24 +264,24 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
           ((:new :dead)
            (setf (io-worker-state worker) :starting
                  (io-worker-thread worker)
-                 (bt2:make-thread (lambda () (%io-worker-main worker))
-                                 :name (format nil "http-backend-async io ~A/~D"
-                                               (io-group-name group)
-                                               (io-worker-index worker)))))
+                 (stack-concurrency:make-thread (lambda () (%io-worker-main worker))
+                                                :name (format nil "http-backend-async io ~A/~D"
+                                                              (io-group-name group)
+                                                              (io-worker-index worker)))))
           ((:starting :closing :closed)
            (let ((left (/ (- deadline (get-internal-real-time))
                           internal-time-units-per-second)))
              (when (<= left 0)
                (error 'io-loop-error
                       :message "the client's I/O thread did not start in time"))
-             (bt2:condition-wait (io-group-cv group) lock :timeout (min left 0.5)))))))))
+             (stack-concurrency:condition-wait (io-group-cv group) lock :timeout (min left 0.5)))))))))
 
 (defun %worker-submit (worker fn &key call pool)
   "Run FN on WORKER's loop thread (WAKE-CALL). CALL, when given, is tracked
    until it finishes, so a dying thread fails it; POOL is dropped with the
    loop. Signals HTTP-CLIENT-CLOSED-ERROR when the worker no longer runs."
   (let ((group (io-worker-group worker)))
-    (bt2:with-lock-held ((io-group-lock group))
+    (stack-concurrency:with-lock ((io-group-lock group))
       (unless (eq (io-worker-state worker) :running)
         (error (if (or (io-group-closed-p group)
                        (eq (io-worker-state worker) :closing))
@@ -324,7 +320,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
    HTTP-CLIENT-CLOSED-ERROR once GROUP is closed."
   (let ((lock (io-group-lock group))
         (per-host (io-group-per-host group)))
-    (bt2:with-lock-held (lock)
+    (stack-concurrency:with-lock (lock)
       (loop
         (when (io-group-closed-p group)
           (error 'http-client-closed-error))
@@ -337,22 +333,22 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
             (setf (io-group-peak-in-flight group)
                   (max (io-group-peak-in-flight group) (io-group-in-flight group)))
             (return t)))
-        (bt2:condition-wait (io-group-cv group) lock :timeout 1)))))
+        (stack-concurrency:condition-wait (io-group-cv group) lock :timeout 1)))))
 
 (defun %release-slot (group host)
-  (bt2:with-lock-held ((io-group-lock group))
+  (stack-concurrency:with-lock ((io-group-lock group))
     (decf (io-group-in-flight group))
     (when (<= (decf (gethash host (io-group-per-host group) 0)) 0)
       (remhash host (io-group-per-host group)))
-    (bt2:condition-broadcast (io-group-cv group))))
+    (stack-concurrency:condition-broadcast (io-group-cv group))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; One blocking attempt on a group
 ;;; ---------------------------------------------------------------------------
 
 (defstruct (io-call (:constructor %make-io-call))
-  (lock (bt2:make-lock :name "io-call"))
-  (cv (bt2:make-condition-variable :name "io-call"))
+  (lock (stack-concurrency:make-lock :name "io-call"))
+  (cv (stack-concurrency:make-condition-variable :name "io-call"))
   group
   worker
   host
@@ -371,7 +367,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
    until %CALL-RELEASE; NIL: a WebSocket connect, not counted). Starts its
    thread if needed. Signals HTTP-CLIENT-CLOSED-ERROR once GROUP is closed,
    IO-LOOP-ERROR when the thread cannot start."
-  (let ((worker (bt2:with-lock-held ((io-group-lock group))
+  (let ((worker (stack-concurrency:with-lock ((io-group-lock group))
                   (when (io-group-closed-p group)
                     (error 'http-client-closed-error))
                   (let ((w (%group-pick-worker group)))
@@ -388,12 +384,12 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
 
 (defun %call-finish (call &key result err)
   "Deliver RESULT or ERR to the waiting caller, once."
-  (bt2:with-lock-held ((io-call-lock call))
+  (stack-concurrency:with-lock ((io-call-lock call))
     (unless (io-call-done call)
       (setf (io-call-result call) result
             (io-call-err call) err
             (io-call-done call) t)
-      (bt2:condition-notify (io-call-cv call))
+      (stack-concurrency:condition-notify (io-call-cv call))
       t)))
 
 (defun %call-release (call)
@@ -402,7 +398,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   (let ((group (io-call-group call))
         (worker (io-call-worker call))
         (had nil))
-    (bt2:with-lock-held ((io-group-lock group))
+    (stack-concurrency:with-lock ((io-group-lock group))
       (setf had (shiftf (io-call-slot-p call) nil))
       (when worker
         (when (shiftf (io-call-counted-p call) nil)
@@ -537,9 +533,9 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
 
 (defun %wait-call (call worker)
   "Wait for CALL to finish. A dead I/O thread fails it."
-  (bt2:with-lock-held ((io-call-lock call))
+  (stack-concurrency:with-lock ((io-call-lock call))
     (loop until (io-call-done call)
-          do (bt2:condition-wait (io-call-cv call) (io-call-lock call) :timeout 1)
+          do (stack-concurrency:condition-wait (io-call-cv call) (io-call-lock call) :timeout 1)
              (unless (or (io-call-done call) (%worker-alive-p worker))
                (setf (io-call-err call) (make-condition 'io-loop-error)
                      (io-call-done call) t)))))
@@ -554,7 +550,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
 (defvar *owned-io-groups* '()
   "Groups clients own, for SHUTDOWN-IO-GROUPS.")
 
-(defvar *io-groups-lock* (bt2:make-lock :name "http-backend-async io groups"))
+(defvar *io-groups-guard* (stack-concurrency:make-lock :name "http-backend-async io groups"))
 
 (defun %shared-io-group ()
   "The process-wide group for *EVENT-BACKEND-MAKER*'s backend class, made on
@@ -562,7 +558,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   (let ((maker *event-backend-maker*))
     (when maker
       (let ((class (class-of (funcall maker))))
-        (bt2:with-lock-held (*io-groups-lock*)
+        (stack-concurrency:with-lock (*io-groups-guard*)
           (let ((g (gethash class *shared-io-groups*)))
             (if (and g (not (io-group-closed-p g)))
                 g
@@ -590,7 +586,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                           :name name :maker maker :size io-threads
                           :max-in-flight max-in-flight
                           :max-in-flight-per-host max-in-flight-per-host)))
-    (bt2:with-lock-held (*io-groups-lock*)
+    (stack-concurrency:with-lock (*io-groups-guard*)
       (push g *owned-io-groups*))
     g))
 
@@ -620,14 +616,14 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
    HTTP-CLIENT-CLOSED-ERROR, the I/O threads end, their loops close and
    their pooled connections are closed. Idempotent."
   (let (running)
-    (bt2:with-lock-held ((io-group-lock group))
+    (stack-concurrency:with-lock ((io-group-lock group))
       (setf (io-group-closed-p group) t)
       (loop for w across (io-group-workers group)
             do (case (io-worker-state w)
                  (:running (setf (io-worker-state w) :closing) (push w running))
                  ((:new :dead) (setf (io-worker-state w) :closed))))
-      (bt2:condition-broadcast (io-group-cv group)))
-    (bt2:with-lock-held (*io-groups-lock*)
+      (stack-concurrency:condition-broadcast (io-group-cv group)))
+    (stack-concurrency:with-lock (*io-groups-guard*)
       (setf *owned-io-groups* (delete group *owned-io-groups*)))
     (dolist (w running)
       (let ((eb (io-worker-event-backend w))
@@ -640,10 +636,10 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                 (error () nil))))))
     (dolist (w running)
       (let ((th (io-worker-thread w)))
-        (when (and th (not (eq th (bt2:current-thread))))
+        (when (and th (not (eq th (stack-concurrency:current-thread))))
           (let ((end (+ (get-internal-real-time)
                         (* *io-group-close-timeout* internal-time-units-per-second))))
-            (loop while (and (bt2:thread-alive-p th)
+            (loop while (and (stack-concurrency:thread-alive-p th)
                              (< (get-internal-real-time) end))
                   do (sleep 0.01))))))
     group))
@@ -660,7 +656,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   "Close every I/O group, shared and owned. Runs at process exit and before
    the image is saved; the next blocking request starts a new shared group."
   (let (groups)
-    (bt2:with-lock-held (*io-groups-lock*)
+    (stack-concurrency:with-lock (*io-groups-guard*)
       (setf groups (append (loop for g being the hash-values of *shared-io-groups*
                                  collect g)
                            *owned-io-groups*))

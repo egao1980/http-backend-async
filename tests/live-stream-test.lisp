@@ -16,7 +16,7 @@
 
 (defstruct gate-origin
   url
-  (gate (bt:make-semaphore :name "sse-gate"))
+  (gate (stack-concurrency:make-semaphore :name "sse-gate"))
   (stalls 0)                  ; gates that timed out: the reader never saw it
   (sent '())                  ; (index . seconds since start), newest first
   (write-failed-at nil)       ; seconds since start, once the peer is gone
@@ -43,8 +43,8 @@
             (%gate-chunk stream (format nil "data: e~D~%~%" i))
             (push (cons i (%gate-seconds origin)) (gate-origin-sent origin))
             (when gated
-              (unless (bt:wait-on-semaphore (gate-origin-gate origin)
-                                            :timeout gate-timeout)
+              (unless (stack-concurrency:wait-on-semaphore (gate-origin-gate origin)
+                                                           :timeout gate-timeout)
                 (incf (gate-origin-stalls origin))))
             (sleep gap))
           (%gate-write stream (format nil "0~C~C~C~C"
@@ -58,7 +58,7 @@
                                                       :element-type '(unsigned-byte 8)))
          (port (usocket:get-local-port server))
          (thread
-           (bt:make-thread
+           (stack-concurrency:make-thread
             (lambda ()
               (handler-case
                   (let ((c (usocket:socket-accept server
@@ -71,10 +71,10 @@
             :name "sse-gate-origin")))
     (setf (gate-origin-url origin) (format nil "http://127.0.0.1:~D/sse" port))
     (unwind-protect (funcall fn origin)
-      (%wait-until (lambda () (not (bt:thread-alive-p thread))) 10)
+      (%wait-until (lambda () (not (stack-concurrency:thread-alive-p thread))) 10)
       (ignore-errors (usocket:socket-close server))
-      (when (bt:thread-alive-p thread)
-        (ignore-errors (bt:destroy-thread thread))))))
+      (when (stack-concurrency:thread-alive-p thread)
+        (ignore-errors (stack-concurrency:destroy-thread thread))))))
 
 (defmacro with-gate-origin ((origin-var &rest serve-args) &body body)
   `(call-with-gate-origin (lambda (,origin-var) ,@body) ,@serve-args))
@@ -102,9 +102,9 @@
 
 (defun %pump-threads ()
   (remove-if-not (lambda (th)
-                   (and (bt:thread-alive-p th)
-                        (search "stream pump" (bt:thread-name th))))
-                 (bt:all-threads)))
+                   (and (stack-concurrency:thread-alive-p th)
+                        (search "stream pump" (stack-concurrency:thread-name th))))
+                 (stack-concurrency:all-threads)))
 
 (defun %wait-until (predicate seconds)
   (loop with end = (+ (get-internal-real-time)
@@ -136,7 +136,7 @@
                      while line
                      when (and (> (length line) 6) (string= "data: " line :end2 6))
                        do (push (cons (subseq line 6) (%gate-seconds origin)) seen)
-                          (bt:signal-semaphore (gate-origin-gate origin)))
+                          (stack-concurrency:signal-semaphore (gate-origin-gate origin)))
             (close (response-body res))))
         (setf seen (nreverse seen))
         (ok (equal '("e0" "e1" "e2" "e3" "e4") (mapcar #'car seen)))

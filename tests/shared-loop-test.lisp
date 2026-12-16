@@ -128,7 +128,7 @@
                                                         :url (%mt-url origin "/ok?ms=20")))
                                                (error (e) e)))))))))
                (sleep 0.5)
-               (bt:interrupt-thread hang-thread (lambda () (throw 'cancel :canceled)))
+               (stack-concurrency:interrupt-thread hang-thread (lambda () (throw 'cancel :canceled)))
                (dolist (th threads) (%join th 30))
                (ok (typep timed-out 'http-timeout-error) (format nil "~S" timed-out))
                (ok (eq :canceled canceled))
@@ -227,9 +227,9 @@
       (let* ((client (make-http-client hb :io-loop :own :timeout 5))
              (group (progn (send hb client (make-http-request
                                             :method :get :url (%mt-url origin "/ok")))
-                           (client-io-group client)))
+                      (client-io-group client)))
              (worker (aref (slot-value group 'http-backend-async::workers) 0))
-             (lock (bt:make-lock)) (cv (bt:make-condition-variable))
+             (lock (stack-concurrency:make-lock)) (cv (stack-concurrency:make-condition-variable))
              (result :none))
         (unwind-protect
              (progn
@@ -240,10 +240,10 @@
                                (send hb client (make-http-request
                                                 :method :get :url (%mt-url origin "/ok")))
                              (http-error (e) e))))
-                    (bt:with-lock-held (lock) (setf result r) (bt:condition-notify cv)))))
-               (bt:with-lock-held (lock)
+                    (stack-concurrency:with-lock (lock) (setf result r) (stack-concurrency:condition-notify cv)))))
+               (stack-concurrency:with-lock (lock)
                  (loop while (eq result :none)
-                       do (bt:condition-wait cv lock :timeout 5)))
+                       do (stack-concurrency:condition-wait cv lock :timeout 5)))
                (ok (typep result 'http-error) (format nil "~S" result)))
           (close-async-client client))))))
 

@@ -193,7 +193,7 @@
                                           :reuse-address t
                                           :element-type '(unsigned-byte 8)))
          (record (make-%proxy-record))
-         (thread (bt:make-thread
+         (thread (stack-concurrency:make-thread
                   (lambda () (%serve-tls-proxy listener record cert requests))
                   :name "https-proxy-fixture")))
     (values (usocket:get-local-port listener) thread record listener)))
@@ -207,7 +207,7 @@
           do (sleep 0.02))
     (ignore-errors (usocket:socket-close listener))
     (unless (%pr-done record)
-      (ignore-errors (bt:destroy-thread thread)))
+      (ignore-errors (stack-concurrency:destroy-thread thread)))
     record))
 
 (defun %https-proxy-get (urls port &key verify pool (proxy-host "127.0.0.1") defaults)

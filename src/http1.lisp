@@ -62,12 +62,12 @@
    (e.g. \"Basic …\") or NIL."
   (let* ((authority (format-host-port host port))
          (out (make-array 128 :element-type '(unsigned-byte 8)
-                             :adjustable t :fill-pointer 0))
-         (crlf (babel:string-to-octets (format nil "~C~C" #\Return #\Newline))))
+                              :adjustable t :fill-pointer 0))
+         (crlf (encoding-protocol:encode-to-octets (format nil "~C~C" #\Return #\Newline) :encoding :utf-8)))
     (labels ((emit (octets)
                (loop for b across octets do (vector-push-extend b out)))
              (emit-line (string)
-               (emit (babel:string-to-octets string :encoding :utf-8))
+               (emit (encoding-protocol:encode-to-octets string :encoding :utf-8))
                (emit crlf)))
       (emit-line (format nil "CONNECT ~A HTTP/1.1" authority))
       (emit-line (format nil "Host: ~A" authority))
@@ -90,8 +90,8 @@
    Requires a complete header block (CRLFCRLF)."
   (let ((hend (%header-block-end buf end)))
     (when hend
-      (let* ((text (babel:octets-to-string buf :encoding :utf-8 :errorp nil
-                                           :end (min hend end)))
+      (let* ((text (encoding-protocol:decode-utf-8-lenient buf
+                                                           :end (min hend end)))
              (line-end (or (search (format nil "~C~C" #\Return #\Newline) text)
                            (length text)))
              (status-line (subseq text 0 line-end)))
@@ -105,10 +105,10 @@
                                                 :start code-start)
                                       (length status-line)))
                         (code (ignore-errors
-                               (parse-integer status-line
-                                              :start code-start
-                                              :end code-end
-                                              :junk-allowed t))))
+                                (parse-integer status-line
+                                               :start code-start
+                                               :end code-end
+                                               :junk-allowed t))))
                    (and code (<= 200 code 299))))))))))
 
 (defun %emit-request-lines (method uri headers &key content-length chunked-p
@@ -117,12 +117,12 @@
   "Shared header serialization → adjustable octet vector (no body)."
   (let* ((target (%request-target uri :absolute-p absolute-p))
          (out (make-array 256 :element-type '(unsigned-byte 8)
-                             :adjustable t :fill-pointer 0))
-         (crlf (babel:string-to-octets (format nil "~C~C" #\Return #\Newline))))
+                              :adjustable t :fill-pointer 0))
+         (crlf (encoding-protocol:encode-to-octets (format nil "~C~C" #\Return #\Newline) :encoding :utf-8)))
     (labels ((emit (octets)
                (loop for b across octets do (vector-push-extend b out)))
              (emit-line (string)
-               (emit (babel:string-to-octets string :encoding :utf-8))
+               (emit (encoding-protocol:encode-to-octets string :encoding :utf-8))
                (emit crlf)))
       (emit-line (format nil "~A ~A HTTP/1.1" (%method-string method) target))
       (dolist (h headers)
@@ -166,10 +166,10 @@
 (defun make-chunk-frame (octets &key (start 0) (end (length octets)))
   "Transfer-Encoding: chunked frame for OCTETS[START:END] (size CRLF data CRLF)."
   (let* ((n (- end start))
-         (size-line (babel:string-to-octets
+         (size-line (encoding-protocol:encode-to-octets
                      (format nil "~X~C~C" n #\Return #\Newline)
                      :encoding :utf-8))
-         (crlf (babel:string-to-octets (format nil "~C~C" #\Return #\Newline)))
+         (crlf (encoding-protocol:encode-to-octets (format nil "~C~C" #\Return #\Newline) :encoding :utf-8))
          (out (make-array (+ (length size-line) n (length crlf))
                           :element-type '(unsigned-byte 8))))
     (replace out size-line)
@@ -178,8 +178,8 @@
     out))
 
 (defparameter +chunked-terminator+
-  (babel:string-to-octets (format nil "0~C~C~C~C" #\Return #\Newline
-                                  #\Return #\Newline)))
+  (encoding-protocol:encode-to-octets (format nil "0~C~C~C~C" #\Return #\Newline
+                                              #\Return #\Newline) :encoding :utf-8))
 
 (defun apply-response-content-encoding (body headers &key (decompress t))
   "Decode BODY per Content-Encoding.

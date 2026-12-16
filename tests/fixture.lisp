@@ -32,7 +32,7 @@
 ;;; Shared async test harness (must load before other test files that use it).
 
 (defun %make-event-backend ()
-  (let* ((name (or (uiop:getenv "HTTP_ASYNC_EVENT_BACKEND") "libuv"))
+  (let* ((name (or (process-protocol:environment-variable "HTTP_ASYNC_EVENT_BACKEND") "libuv"))
          (key (intern (string-upcase name) :keyword))
          (sys (ecase key
                 (:libuv "event-backend-libuv")
@@ -93,24 +93,24 @@
         (err nil)
         (done nil))
     (blackbird:catcher
-      (blackbird:attach
-       promise
-       (lambda (res)
-         (setf result res)
-         (bt:make-thread
-          (lambda ()
-            (handler-case
-                (progn
-                  (setf octets (slurp-octets (body-stream res)))
-                  (setf done t)
-                  (stop event-backend event-loop))
-              (error (e)
-                (setf err e done t)
-                (stop event-backend event-loop))))
-          :name "async-want-stream-slurp")))
-      (error (e)
-        (setf err e done t)
-        (stop event-backend event-loop)))
+     (blackbird:attach
+      promise
+      (lambda (res)
+        (setf result res)
+        (stack-concurrency:make-thread
+         (lambda ()
+           (handler-case
+               (progn
+                 (setf octets (slurp-octets (body-stream res)))
+                 (setf done t)
+                 (stop event-backend event-loop))
+             (error (e)
+               (setf err e done t)
+               (stop event-backend event-loop))))
+         :name "async-want-stream-slurp")))
+     (error (e)
+            (setf err e done t)
+            (stop event-backend event-loop)))
     (sleep* event-backend event-loop timeout
             :callback (lambda ()
                         (unless done
@@ -321,7 +321,7 @@
     (setf *fixture-socket* server
           *fixture-port* port
           *fixture-thread*
-          (bt:make-thread
+          (stack-concurrency:make-thread
            (lambda ()
              ;; Counts only while SERVER is the current fixture's: on Windows the
              ;; accept blocked in a stopped fixture's thread returns after the next
@@ -365,10 +365,10 @@
           *fixture-keep-alive* nil
           *fixture-thread* nil)
     (when s (ignore-errors (usocket:socket-close s)))
-    (when (and thread (bt:thread-alive-p thread))
-      (ignore-errors (bt:destroy-thread thread))
+    (when (and thread (stack-concurrency:thread-alive-p thread))
+      (ignore-errors (stack-concurrency:destroy-thread thread))
       (loop repeat 400
-            while (bt:thread-alive-p thread)
+            while (stack-concurrency:thread-alive-p thread)
             do (sleep 0.005)))))
 
 (defun fixture-url (path)

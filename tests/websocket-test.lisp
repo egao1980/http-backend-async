@@ -69,7 +69,7 @@
   (let ((fn (find-symbol "FEATURE-OR-ENV-ENABLED-P" :ws-protocol)))
     (if (and fn (fboundp fn))
         (funcall fn :http-async-ws-h2-live "HTTP_ASYNC_WS_H2_LIVE")
-        (let ((v (uiop:getenv "HTTP_ASYNC_WS_H2_LIVE")))
+        (let ((v (process-protocol:environment-variable "HTTP_ASYNC_WS_H2_LIVE")))
           (and v (not (member (string-downcase v)
                               '("" "0" "false" "no" "off")
                               :test #'string=)))))))
@@ -84,7 +84,7 @@
     (t
      (let* ((b (make-instance 'async-backend))
             (c (make-ws-client b :transport :http/2))
-            (url (or (uiop:getenv "HTTP_ASYNC_WS_H2_URL")
+            (url (or (process-protocol:environment-variable "HTTP_ASYNC_WS_H2_URL")
                      "wss://http2.akamai.com/"))) ; often ENABLE_CONNECT; may not echo
        (handler-case
            (let ((conn (ws-protocol:connect b c url :transport :http/2)))
@@ -97,8 +97,8 @@
            (fail (format nil "unexpected: ~A" e))))))))
 
 (defun %ws-pump-threads ()
-  (remove-if-not (lambda (th) (equal "async-ws-event-loop" (bt:thread-name th)))
-                 (bt:all-threads)))
+  (remove-if-not (lambda (th) (equal "async-ws-event-loop" (stack-concurrency:thread-name th)))
+                 (stack-concurrency:all-threads)))
 
 (deftest failed-ws-connect-stops-its-pump
   "#92: a blocking CONNECT that fails stops its own loop pump from the loop

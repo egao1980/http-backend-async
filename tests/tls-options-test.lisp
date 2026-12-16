@@ -61,11 +61,11 @@
   (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t
                                                         :element-type '(unsigned-byte 8)))
          (record (make-%tls-origin))
-         (thread (bt:make-thread (lambda () (%serve-tls-origin listener record client-ca))
-                                 :name "tls-origin-fixture")))
+         (thread (stack-concurrency:make-thread (lambda () (%serve-tls-origin listener record client-ca))
+                                                :name "tls-origin-fixture")))
     (unwind-protect
          (let ((result (funcall fn (usocket:get-local-port listener))))
-           (bt:join-thread thread)
+           (stack-concurrency:join-thread thread)
            (values result record))
       (ignore-errors (usocket:socket-close listener)))))
 
