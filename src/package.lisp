@@ -120,4 +120,14 @@
            #:loop-pool-key
            #:unsupported-implementation
            #:unsupported-implementation-implementation
-           #:socket-fd-supported-p))
+           #:socket-fd-supported-p
+           #:http-response-too-large
+           #:http-response-too-large-limit-name
+           #:http-response-too-large-limit
+           #:http-response-too-large-detail
+           #:*max-response-header-octets*
+           #:*max-interim-responses*
+           #:*max-response-body-octets*
+           #:*max-content-codings*
+           #:*ws-max-message-octets*
+           #:*ws-close-timeout*))

@@ -58,7 +58,11 @@
                ())))
     (eval `(defmethod ,apply-data ((stream async-h2-ws-stream) data start end)
              (loop for i from start below end
-                   do (vector-push-extend (aref data i) (h2-ws-payload stream)))))
+                   do (vector-push-extend (aref data i) (h2-ws-payload stream)))
+             ;; Credit the octets back at once (#152): without WINDOW_UPDATE the
+             ;; peer stopped after 64 KiB. The payload is bounded by
+             ;; *WS-MAX-MESSAGE-OCTETS* instead.
+             (%h2-write-window-update stream (- end start))))
     (when process-end
       (eval `(defmethod ,process-end :after ((connection t) (stream async-h2-ws-stream))
                (declare (ignore connection))
@@ -67,6 +71,16 @@
       (eval `(defmethod ,peer-ends :after ((stream async-h2-ws-stream))
                (setf (h2-ws-peer-ended-p stream) t))))
     t))
+
+(defvar *ws-max-message-octets* (* 64 1024 1024)
+  "The most octets one WebSocket message may take, its fragments together
+   (#153). Past it the client sends Close 1009 (message too big), fires
+   :ERROR and closes. NIL: fast-websocket's own frame limit only. Read when
+   the connection opens.")
+
+(defvar *ws-close-timeout* 5
+  "Seconds CLOSE-CONNECTION waits for the peer's Close before it closes the
+   socket anyway (#153).")
 
 (defclass async-ws-connection (ws-protocol:ws-connection)
   ((event-backend :initarg :event-backend :reader async-ws-event-backend)
@@ -88,7 +102,21 @@
    (parser :initform nil :accessor async-ws-parser)
    (closed-p :initform nil :accessor async-ws-closed-p)
    (loop-thread :initform nil :accessor async-ws-loop-thread)
-   (owns-loop-p :initform nil :accessor async-ws-owns-loop-p)))
+   (owns-loop-p :initform nil :accessor async-ws-owns-loop-p)
+   ;; Closing handshake (#153), RFC 6455 §7.1.
+   (close-sent-p :initform nil :accessor async-ws-close-sent-p)
+   (close-received-p :initform nil :accessor async-ws-close-received-p)
+   (close-after-flush-p :initform nil :accessor async-ws-close-after-flush-p
+                        :documentation "Tear down once the output is written.")
+   (close-fired-p :initform nil :accessor async-ws-close-fired-p)
+   (close-timer :initform nil :accessor async-ws-close-timer)
+   (max-message-octets :initform nil :accessor async-ws-max-message-octets)
+   (message-octets :initform 0 :accessor async-ws-message-octets
+                   :documentation "Octets fed to the parser since the last whole message.")
+   (in-buf :initform (make-array 0 :element-type '(unsigned-byte 8)
+                                   :adjustable t :fill-pointer 0)
+           :reader async-ws-in-buf
+           :documentation "Inbound octets short of a whole frame (%WS-FRAME-SIZE).")))
 
 (defun %fw-sym (name)
   (or (find-symbol name :fast-websocket)
@@ -113,30 +141,79 @@
         (setf (fill-pointer buf) 0)
         out))))
 
+(defun %async-ws-queue-frame (conn data type &key code)
+  "Queue one frame on CONN's HTTP/2 stream (DATA frames of 16 KiB at most).
+   Loop thread only; %ASYNC-WS-SERVICE-OUT writes it."
+  (ensure-fast-websocket)
+  (let ((frame (funcall (symbol-function (%fw-sym "COMPOSE-FRAME"))
+                        data :type type :code code :masking t)))
+    (h2-write-data (async-ws-h2-session conn) (async-ws-h2-stream conn) frame
+                   :end-stream nil)))
+
+(defun %async-ws-fire-close (conn code reason)
+  "Fire :CLOSE once."
+  (unless (async-ws-close-fired-p conn)
+    (setf (async-ws-close-fired-p conn) t)
+    (%async-ws-fire conn :close :code code :reason reason)))
+
+(defun %async-ws-send-close (conn code reason)
+  "Queue our Close frame once (CODE NIL: 1000), state :CLOSING."
+  (unless (async-ws-close-sent-p conn)
+    (setf (async-ws-close-sent-p conn) t
+          (ws-protocol:%connection-ready-state conn) :closing)
+    (%async-ws-queue-frame conn (or reason "") :close :code code)))
+
+(defun %async-ws-peer-close (conn code reason)
+  "The peer's Close: fire :CLOSE with its code and reason, echo it (unless
+   ours went first) and close the socket once that is written (RFC 6455 §5.5.1)."
+  (unless (async-ws-close-received-p conn)
+    (setf (async-ws-close-received-p conn) t
+          (ws-protocol:%connection-ready-state conn) :closing)
+    (%async-ws-fire-close conn code (and reason (plusp (length reason)) reason))
+    (%async-ws-send-close conn (and code (/= code 1005) (/= code 1006) code) nil)
+    (setf (async-ws-close-after-flush-p conn) t)))
+
+(defun %async-ws-fail-protocol (conn code reason)
+  "A frame the parser refused (CODE: 1002 protocol error, 1009 too big, 1007
+   bad UTF-8): fire :ERROR, send Close CODE, close after it is written."
+  (%async-ws-fire conn :error
+                  (make-condition 'ws-protocol:ws-protocol-error
+                                  :message (format nil "~A: ~A" code reason)))
+  (setf (async-ws-parser conn) nil)
+  (%async-ws-send-close conn code nil)
+  (setf (async-ws-close-after-flush-p conn) t))
+
 (defun %async-ws-install-parser (conn)
+  "The RFC 6455 frame parser for CONN's inbound octets. Runs on the loop
+   thread, inside %ASYNC-WS-DRAIN-PAYLOAD: frames it queues (Pong, the Close
+   echo) go out with the next %ASYNC-WS-SERVICE-OUT."
   (ensure-fast-websocket)
   (let* ((make-ws (symbol-function (%fw-sym "MAKE-WS")))
          (make-parser (symbol-function (%fw-sym "MAKE-PARSER")))
-         (ws (funcall make-ws)))
+         (ws (funcall make-ws))
+         (max (setf (async-ws-max-message-octets conn) *ws-max-message-octets*)))
     (setf (async-ws-parser conn)
-          (funcall make-parser ws
-                   :require-masking nil
-                   :message-callback
-                   (lambda (msg) (%async-ws-fire conn :message msg))
-                   :pong-callback
-                   (lambda (payload) (%async-ws-fire conn :pong payload))
-                   :close-callback
-                   (lambda (payload &key code)
-                     (declare (ignore payload))
-                     (setf (async-ws-closed-p conn) t
-                           (ws-protocol:%connection-ready-state conn) :closed)
-                     (%async-ws-fire conn :close :code code :reason nil))
-                   :error-callback
-                   (lambda (code reason)
-                     (%async-ws-fire conn :error
-                                     (make-condition 'ws-protocol:ws-protocol-error
-                                                     :message
-                                                     (format nil "~A: ~A" code reason))))))))
+          (apply make-parser ws
+                 :require-masking nil
+                 :message-callback
+                 (lambda (msg)
+                   (setf (async-ws-message-octets conn) 0)
+                   (unless (async-ws-close-received-p conn)
+                     (%async-ws-fire conn :message msg)))
+                 ;; RFC 6455 §5.5.2: a Ping is answered with a Pong of its payload.
+                 :ping-callback
+                 (lambda (payload)
+                   (unless (async-ws-close-sent-p conn)
+                     (%async-ws-queue-frame conn payload :pong)))
+                 :pong-callback
+                 (lambda (payload) (%async-ws-fire conn :pong payload))
+                 :close-callback
+                 (lambda (reason &key code)
+                   (%async-ws-peer-close conn code reason))
+                 :error-callback
+                 (lambda (code reason)
+                   (%async-ws-fail-protocol conn code reason))
+                 (when max (list :max-length (min max #x3ffffff)))))))
 
 (defun %ws-url-parts (url)
   (let* ((uri (quri:uri url))
@@ -157,14 +234,20 @@
     (setf (async-ws-io-handle conn) nil
           (async-ws-io-dir conn) nil)))
 
-(defun %async-ws-teardown (conn &key (stop-loop t))
+(defun %async-ws-teardown (conn &key (stop-loop t) (code nil) (reason nil))
+  "Close CONN's socket and TLS session and drop its fd from the loop. Fires
+   :CLOSE (CODE, REASON) unless it already fired."
   (%async-ws-stop-io conn)
+  (when-let ((timer (async-ws-close-timer conn)))
+    (ignore-errors (cancel (async-ws-event-backend conn) timer))
+    (setf (async-ws-close-timer conn) nil))
   (ignore-errors (tls-close (async-ws-tls conn)))
   (setf (async-ws-tls conn) nil)
   (ignore-errors (close-socket (async-ws-socket conn)))
   (setf (async-ws-socket conn) nil
         (async-ws-closed-p conn) t
         (ws-protocol:%connection-ready-state conn) :closed)
+  (%async-ws-fire-close conn code reason)
   (when (and stop-loop (async-ws-owns-loop-p conn))
     (ignore-errors
       (stop (async-ws-event-backend conn) (async-ws-event-loop conn)))))
@@ -201,8 +284,12 @@
        (let ((pos (+ from n)))
          (values pos (>= pos to) nil))))))
 
-(defun %async-ws-flush-out (conn on-io)
-  "Flush pump OUT via TLS. Returns T when drained."
+(defun %async-ws-flush-out (conn)
+  "Write CONN's pending output: what is left of OUT from OUT-POS, then
+   whatever the HTTP/2 session queued since, in order. New frames stay in
+   the pump until OUT is written, so nothing pending is replaced (#152).
+   → :DRAINED, :BLOCKED (the socket took part of it), :WANT-READ or
+   :WANT-WRITE (TLS: retry with the same octets)."
   (loop
     (when (or (null (async-ws-out conn))
               (>= (async-ws-out-pos conn) (length (async-ws-out conn))))
@@ -212,8 +299,7 @@
         (setf (async-ws-out conn) (h2-pump-take-out (async-ws-h2-pump conn))
               (async-ws-out-pos conn) 0))
       (unless (async-ws-out conn)
-        (%async-ws-arm-io conn :read on-io)
-        (return t)))
+        (return :drained)))
     (multiple-value-bind (pos done want)
         (%async-ws-write-octets conn
                                 (async-ws-out conn)
@@ -221,20 +307,76 @@
                                 (length (async-ws-out conn)))
       (setf (async-ws-out-pos conn) pos)
       (cond
-        (want (%async-ws-arm-tls-want conn want on-io) (return nil))
-        ((not done) (return nil))
+        (want (return want))
+        ((not done) (return :blocked))
         (t (setf (async-ws-out conn) nil
                  (async-ws-out-pos conn) 0))))))
 
+(defun %async-ws-service-out (conn)
+  "Write what CONN has pending, then arm its fd: :READ when all is written,
+   :READ-WRITE while output waits, so a partial write goes on as soon as the
+   socket takes more (#152). After a finished closing handshake: tear down."
+  (let ((state (%async-ws-flush-out conn)))
+    (if (and (eq state :drained) (async-ws-close-after-flush-p conn))
+        (%async-ws-teardown conn)
+        (%async-ws-arm-io conn
+                          (if (eq state :drained) :read :read-write)
+                          (%async-ws-io-callback conn)))))
+
+(defun %ws-frame-size (buf start end)
+  "Octets of the RFC 6455 frame at START in BUF (header included), or NIL
+   while its header is not all in BUF[START:END]. Second value: its payload
+   length.
+
+   The parser is fed whole frames only: fast-websocket 0.1 keeps only the
+   last part of an unfragmented frame that reaches it in two calls, so a
+   message split across TLS reads or HTTP/2 DATA frames lost its start (#152)."
+  (when (>= (- end start) 2)
+    (let* ((b1 (aref buf (1+ start)))
+           (len7 (logand b1 #x7f))
+           (ext (case len7 (126 2) (127 8) (t 0)))
+           (head (+ 2 ext (if (logbitp 7 b1) 4 0))))
+      (when (>= (- end start) (+ 2 ext))
+        (let ((len (if (zerop ext)
+                       len7
+                       (loop with n = 0
+                             for i from (+ start 2) below (+ start 2 ext)
+                             do (setf n (+ (ash n 8) (aref buf i)))
+                             finally (return n)))))
+          (values (+ head len) len))))))
+
 (defun %async-ws-drain-payload (conn)
-  (let ((chunk (%take-ws-payload (async-ws-h2-stream conn))))
+  "Feed the whole frames the HTTP/2 stream holds to the parser; keep a
+   partial one for the next DATA. T when the connection is gone (the peer
+   ended its stream)."
+  (let ((chunk (%take-ws-payload (async-ws-h2-stream conn)))
+        (in (async-ws-in-buf conn))
+        (max (async-ws-max-message-octets conn)))
     (when (and chunk (async-ws-parser conn))
-      (funcall (async-ws-parser conn) chunk)))
+      (loop for b across chunk do (vector-push-extend b in))
+      (let ((end (fill-pointer in))
+            (pos 0)
+            (too-big nil))
+        (loop
+          (multiple-value-bind (size payload) (%ws-frame-size in pos end)
+            (cond
+              ((and payload max (> payload max)) (setf too-big t) (return))
+              ((or (null size) (> (+ pos size) end)) (return))
+              (t (incf pos size)))))
+        ;; the fragments of one message count together (reset by the
+        ;; message callback)
+        (incf (async-ws-message-octets conn) pos)
+        (if (or too-big (and max (> (async-ws-message-octets conn) max)))
+            (progn
+              (setf (fill-pointer in) 0)
+              (%async-ws-fail-protocol conn 1009 "message over the size limit"))
+            (when (plusp pos)
+              (let ((frames (coerce (subseq in 0 pos) '(simple-array (unsigned-byte 8) (*)))))
+                (replace in in :start2 pos :end2 end)
+                (setf (fill-pointer in) (- end pos))
+                (funcall (async-ws-parser conn) frames)))))))
   (when (h2-ws-peer-ended-p (async-ws-h2-stream conn))
-    (setf (async-ws-closed-p conn) t
-          (ws-protocol:%connection-ready-state conn) :closed)
-    (%async-ws-fire conn :close :code nil :reason "peer end")
-    (%async-ws-teardown conn)
+    (%async-ws-teardown conn :reason "peer end")
     t))
 
 (defun %async-ws-schedule (conn thunk)
@@ -309,6 +451,16 @@
                                                 (princ-to-string value))))
                  :auth (ws-client-auth client)))
                (protocols (ws-client-protocols client)))
+          ;; CR/LF in a handshake header or subprotocol (#151): refused before dialling.
+          (handler-case
+              (%check-request-head :connect (%request-target uri)
+                                   (append client-headers
+                                           (mapcar (lambda (p) (cons "sec-websocket-protocol" p))
+                                                   protocols))
+                                   :pseudo-headers-p t)
+            (http-protocol-error (e)
+              (if error-callback (funcall error-callback e) (error e))
+              (return-from connect-async nil)))
           (labels
               ((next-tick (fn)
                  (sleep* event-backend event-loop 0 :callback fn))
@@ -402,6 +554,10 @@
                    (%async-ws-arm-io conn :read
                                      (%async-ws-io-callback conn))
                    (%async-ws-fire conn :open)
+                   ;; DATA that came with the 200, and frames queued since: read and
+                   ;; write them now, not on the next socket event.
+                   (let ((c conn))
+                     (next-tick (lambda () (%async-ws-on-io c :ok))))
                    (handler-case (funcall cb conn)
                      (error (e) (warn "ws callback failed: ~A" e)))))
                (begin-h2 ()
@@ -616,81 +772,57 @@
     (%async-ws-on-io conn status code)))
 
 (defun %async-ws-on-io (conn status &optional code)
+  "Steady-state I/O: read and parse what arrived (frames it answers are
+   queued), then write what is pending and re-arm."
   (when (async-ws-closed-p conn)
     (return-from %async-ws-on-io nil))
   (when (eq status :error)
     (%async-ws-fire conn :error
                     (make-condition 'ws-protocol:ws-connection-error
                                     :message (poll-error-message code)))
-    (%async-ws-teardown conn)
+    (%async-ws-teardown conn :reason "poll error")
     (return-from %async-ws-on-io nil))
   (handler-case
-      (ecase (async-ws-phase conn)
-        (:ws-write
-         (when (%async-ws-flush-out conn (%async-ws-io-callback conn))
-           (setf (async-ws-phase conn) :ws-open)
-           (%async-ws-arm-io conn :read (%async-ws-io-callback conn))))
-        (:ws-open
-         (loop
-           (multiple-value-bind (n want)
-               (tls-read-octets (async-ws-tls conn) (async-ws-recv-buf conn))
-             (cond
-               (want
-                (%async-ws-arm-tls-want
-                 conn want (%async-ws-io-callback conn))
-                (return))
-               ((null n)
-                (%async-ws-arm-io conn :read
-                                  (%async-ws-io-callback conn))
-                (return))
-               ((zerop n)
-                (%async-ws-fire conn :close :code nil :reason "eof")
-                (%async-ws-teardown conn)
-                (return))
-               (t
-                (h2-pump-feed-in (async-ws-h2-pump conn)
-                                 (async-ws-recv-buf conn) n)
-                (handler-case (h2-process-pending (async-ws-h2-session conn))
-                  (error (e)
-                    (%async-ws-fire conn :error e)
-                    (%async-ws-teardown conn)
-                    (return-from %async-ws-on-io nil)))
-                (when (%async-ws-drain-payload conn)
-                  (return-from %async-ws-on-io nil))
-                (when (h2-pump-pending-out-p (async-ws-h2-pump conn))
-                  (setf (async-ws-out conn)
-                        (h2-pump-take-out (async-ws-h2-pump conn))
-                        (async-ws-out-pos conn) 0
-                        (async-ws-phase conn) :ws-write)
-                  (%async-ws-arm-io conn :write
-                                    (%async-ws-io-callback conn))
-                  (return-from %async-ws-on-io
-                    (%async-ws-on-io conn :ok)))
-                (%async-ws-arm-io conn :read
-                                  (%async-ws-io-callback conn))
-                (return)))))))
+      (progn
+        (loop
+          (multiple-value-bind (n want)
+              (tls-read-octets (async-ws-tls conn) (async-ws-recv-buf conn))
+            (cond
+              ((or want (null n)) (return))
+              ((zerop n)
+               (%async-ws-teardown conn :reason "eof")
+               (return-from %async-ws-on-io nil))
+              (t
+               (h2-pump-feed-in (async-ws-h2-pump conn)
+                                (async-ws-recv-buf conn) n)
+               (h2-process-pending (async-ws-h2-session conn))
+               (when (or (%async-ws-drain-payload conn)
+                         (async-ws-closed-p conn))
+                 (return-from %async-ws-on-io nil))))))
+        (%async-ws-service-out conn))
     (error (e)
       (%async-ws-fire conn :error e)
-      (%async-ws-teardown conn))))
+      (%async-ws-teardown conn :reason (princ-to-string e)))))
 
 (defun %async-ws-send-frame (connection octets &key (type :text))
-  (when (async-ws-closed-p connection)
+  (when (or (async-ws-closed-p connection)
+            (and (not (eq type :close)) (async-ws-close-sent-p connection)))
     (error 'ws-protocol:ws-connection-error :message "WebSocket is closed"))
   (ensure-fast-websocket)
-  (let* ((compose (symbol-function (%fw-sym "COMPOSE-FRAME")))
-         (write-data (%h2-sym "WRITE-DATA-FRAME" :http2/core))
-         (frame (funcall compose octets :type type :masking t)))
-    (labels ((do-send ()
-               (funcall write-data (async-ws-h2-stream connection) frame
-                        :end-stream nil)
-               (when (h2-pump-pending-out-p (async-ws-h2-pump connection))
-                 (setf (async-ws-out connection)
-                       (h2-pump-take-out (async-ws-h2-pump connection))
-                       (async-ws-out-pos connection) 0
-                       (async-ws-phase connection) :ws-write)
-                 (%async-ws-on-io connection :ok))))
-      ;; Always hop onto the loop (safe if already there via defer).
-      (%async-ws-schedule connection #'do-send))))
+  ;; On the loop thread: the frame is queued behind what is pending, never
+  ;; over it (#152).
+  (%async-ws-schedule
+   connection
+   (lambda ()
+     (unless (or (async-ws-closed-p connection)
+                 (async-ws-close-sent-p connection))
+       (handler-case
+           (progn
+             (%async-ws-queue-frame connection octets type)
+             (%async-ws-service-out connection))
+         (error (e)
+           (%async-ws-fire connection :error e)
+           (%async-ws-teardown connection :reason (princ-to-string e))))))))
 
 (defmethod send-text ((connection async-ws-connection) text &key)
   (%async-ws-send-frame connection text :type :text))
@@ -702,15 +834,37 @@
   (%async-ws-send-frame connection (or payload #()) :type :ping))
 
 (defmethod close-connection ((connection async-ws-connection) &key code reason)
-  (declare (ignore code reason))
-  (unless (async-ws-closed-p connection)
+  "Start the closing handshake: send Close CODE (default 1000) and REASON;
+   the socket closes when the peer's Close arrives, or after
+   *WS-CLOSE-TIMEOUT* s (#153)."
+  (unless (or (async-ws-closed-p connection)
+              (async-ws-close-sent-p connection))
     (setf (ws-protocol:%connection-ready-state connection) :closing)
-    (ignore-errors
-      (%async-ws-send-frame connection #() :type :close))
-    (%async-ws-schedule
-     connection
-     (lambda ()
-       (%async-ws-teardown connection))))
+    (let ((timeout *ws-close-timeout*))
+      (%async-ws-schedule
+       connection
+       (lambda ()
+         (unless (or (async-ws-closed-p connection)
+                     (async-ws-close-sent-p connection))
+           (handler-case
+               (progn
+                 (%async-ws-send-close connection code reason)
+                 (when (async-ws-close-received-p connection)
+                   (setf (async-ws-close-after-flush-p connection) t))
+                 (setf (async-ws-close-timer connection)
+                       (sleep* (async-ws-event-backend connection)
+                               (async-ws-event-loop connection)
+                               timeout
+                               :callback
+                               (lambda ()
+                                 (setf (async-ws-close-timer connection) nil)
+                                 (unless (async-ws-closed-p connection)
+                                   (%async-ws-teardown connection
+                                                       :code code :reason "close timeout")))))
+                 (%async-ws-service-out connection))
+             (error (e)
+               (%async-ws-fire connection :error e)
+               (%async-ws-teardown connection :reason (princ-to-string e)))))))))
   t)
 
 (defmethod on-event ((connection async-ws-connection) event handler)

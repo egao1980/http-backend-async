@@ -72,6 +72,7 @@
       (emit-line (format nil "CONNECT ~A HTTP/1.1" authority))
       (emit-line (format nil "Host: ~A" authority))
       (when proxy-authorization
+        (%check-header-value "Proxy-Authorization" proxy-authorization)
         (emit-line (format nil "Proxy-Authorization: ~A" (reveal proxy-authorization))))
       (emit crlf)
       (coerce out '(simple-array (unsigned-byte 8) (*))))))
@@ -111,6 +112,64 @@
                                                :junk-allowed t))))
                    (and code (<= 200 code 299))))))))))
 
+;;; Request head checks (#151): a CR or LF that reaches the wire in the request
+;;; line or a header line ends it and lets the text add headers, or a second
+;;; request on a kept-alive connection.
+
+(defun %tchar-p (char)
+  "RFC 9110 §5.6.2 tchar."
+  (or (char<= #\a char #\z)
+      (char<= #\A char #\Z)
+      (char<= #\0 char #\9)
+      (find char "!#$%&'*+-.^_`|~")))
+
+(defun %header-name-string (name)
+  (if (stringp name) name (princ-to-string name)))
+
+(defun %check-token (what string)
+  (when (or (zerop (length string)) (notevery #'%tchar-p string))
+    (error 'http-protocol-error
+           :message (format nil "~A is not an HTTP token: ~S" what string)))
+  string)
+
+(defun %check-header-value (name value)
+  "Refuse a header VALUE with CR, LF or NUL. The message names the header,
+   not the value (it may be a secret)."
+  (let ((v (reveal value)))
+    (when (find-if (lambda (c) (member c '(#\Return #\Newline #\Nul)))
+                   (if (stringp v) v (princ-to-string v)))
+      (error 'http-protocol-error
+             :message (format nil "header ~A: the value holds CR, LF or NUL" name)))
+    value))
+
+(defun %check-request-target (target)
+  (when (find-if (lambda (c)
+                   (let ((code (char-code c)))
+                     (or (<= code 32) (= code 127))))
+                 target)
+    (error 'http-protocol-error
+           :message (format nil "request target holds a space or control character: ~S"
+                            target)))
+  target)
+
+(defun %check-request-head (method target headers &key pseudo-headers-p)
+  "Signal HTTP-PROTOCOL-ERROR, before any octet is written, unless METHOD
+   and each header name are tokens, no header value holds CR, LF or NUL and
+   TARGET (string) has no space or control character. PSEUDO-HEADERS-P
+   (HTTP/2): names that are keywords or start with a colon are not checked
+   as tokens."
+  (%check-token "method" (%method-string method))
+  (%check-request-target target)
+  (dolist (h headers)
+    (let ((name (car h)))
+      (unless (and pseudo-headers-p
+                   (or (keywordp name)
+                       (let ((s (%header-name-string name)))
+                         (and (plusp (length s)) (char= #\: (char s 0))))))
+        (%check-token "header name" (%header-name-string name)))
+      (%check-header-value (%header-name-string name) (cdr h))))
+  t)
+
 (defun %emit-request-lines (method uri headers &key content-length chunked-p
                                                  absolute-p
                                                  (keep-alive t))
@@ -119,6 +178,7 @@
          (out (make-array 256 :element-type '(unsigned-byte 8)
                               :adjustable t :fill-pointer 0))
          (crlf (encoding-protocol:encode-to-octets (format nil "~C~C" #\Return #\Newline) :encoding :utf-8)))
+    (%check-request-head method target headers)
     (labels ((emit (octets)
                (loop for b across octets do (vector-push-extend b out)))
              (emit-line (string)
@@ -181,30 +241,67 @@
   (encoding-protocol:encode-to-octets (format nil "0~C~C~C~C" #\Return #\Newline
                                               #\Return #\Newline) :encoding :utf-8))
 
-(defun apply-response-content-encoding (body headers &key (decompress t))
+(defun %check-content-codings (codings limits)
+  (let ((max (getf limits :max-content-codings)))
+    (when (and max (> (length codings) max))
+      (%response-too-large :max-content-codings max
+                           (format nil "~D codings stacked on the body" (length codings))))))
+
+(defun %decode-content-codings-capped (codings body max)
+  "BODY decoded through CODINGS (wire order), at most MAX octets: past that
+   HTTP-RESPONSE-TOO-LARGE, before more is kept. The decoders are read as
+   streams, so a small body that inflates to gigabytes stops at MAX."
+  (let* ((source (reduce (lambda (acc coding) (make-decoding-stream coding acc))
+                         (reverse codings)
+                         :initial-value (make-octet-input-stream body)))
+         (out (make-array (min (* 4 (max 1 (length body))) max (* 16 1024 1024))
+                          :element-type '(unsigned-byte 8)
+                          :adjustable t :fill-pointer 0))
+         (buf (make-array 65536 :element-type '(unsigned-byte 8))))
+    (unwind-protect
+         (loop for n = (read-sequence buf source)
+               while (plusp n)
+               do (when (> (+ (length out) n) max)
+                    (%response-too-large :max-response-body-octets max
+                                         "decoded body over the limit"))
+                  (let ((old (length out)))
+                    (when (> (+ old n) (array-dimension out 0))
+                      (setf out (adjust-array out (min max (max (+ old n) (* 2 old)))
+                                              :fill-pointer old)))
+                    (setf (fill-pointer out) (+ old n))
+                    (replace out buf :start1 old :end2 n)))
+      (ignore-errors (close source)))
+    (coerce out '(simple-array (unsigned-byte 8) (*)))))
+
+(defun apply-response-content-encoding (body headers &key (decompress t) limits)
   "Decode BODY per Content-Encoding.
-   Vector path: decode-content-codings.
-   Stream path: WRAP-RESPONSE-BODY-STREAM (Gray CE chain)."
-  (cond
-    ((streamp body)
-     (wrap-response-body-stream body headers :decompress decompress))
-    (t
-     (let* ((ce (gethash "content-encoding" headers))
-            (codings (parse-content-encoding ce)))
-       (cond
-         ((or (null decompress) (null codings)
-              ;; HEAD, 204 and 304 carry Content-Encoding but no body: there
-              ;; is nothing to decode (gzip of zero octets is "Unexpected EOF")
-              (zerop (length body)))
-          (values body headers))
-         (t
-          (let* ((decoded (decode-content-codings codings body))
-                 (ht (let ((n (make-hash-table :test #'equal)))
-                       (maphash (lambda (k v) (setf (gethash k n) v)) headers)
-                       (remhash "content-encoding" n)
-                       (remhash "content-length" n)
-                       n)))
-            (values decoded ht))))))))
+   Vector path: decode-content-codings, at most LIMITS' :MAX-RESPONSE-BODY-OCTETS
+   decoded octets. Stream path: WRAP-RESPONSE-BODY-STREAM (Gray CE chain).
+   Either way more than LIMITS' :MAX-CONTENT-CODINGS codings signal
+   HTTP-RESPONSE-TOO-LARGE (#154)."
+  (let* ((ce (gethash "content-encoding" headers))
+         (codings (parse-content-encoding ce)))
+    (when decompress
+      (%check-content-codings codings limits))
+    (cond
+      ((streamp body)
+       (wrap-response-body-stream body headers :decompress decompress))
+      ((or (null decompress) (null codings)
+           ;; HEAD, 204 and 304 carry Content-Encoding but no body: there
+           ;; is nothing to decode (gzip of zero octets is "Unexpected EOF")
+           (zerop (length body)))
+       (values body headers))
+      (t
+       (let* ((max (getf limits :max-response-body-octets))
+              (decoded (if max
+                           (%decode-content-codings-capped codings body max)
+                           (decode-content-codings codings body)))
+              (ht (let ((n (make-hash-table :test #'equal)))
+                    (maphash (lambda (k v) (setf (gethash k n) v)) headers)
+                    (remhash "content-encoding" n)
+                    (remhash "content-length" n)
+                    n)))
+         (values decoded ht))))))
 
 (defun %status-code-at (buf start)
   "The status code of the status line at START in BUF (HTTP/1.x NNN ...),
@@ -221,18 +318,20 @@
 
 (defun %interim-prefix (buf)
   "Where the final response starts in BUF, past any interim (1xx but 101)
-   responses: an index, or NIL while more octets are needed to tell."
-  (let ((start 0))
+   responses: an index, or NIL while more octets are needed to tell. Second
+   value: how many complete interim responses BUF holds before it."
+  (let ((start 0)
+        (count 0))
     (loop
       (let ((status (%status-code-at buf start)))
         (cond
-          ((eq status :incomplete) (return nil))
+          ((eq status :incomplete) (return (values nil count)))
           ((and (integerp status) (<= 100 status 199) (/= status 101))
            (let ((end (%header-block-end (subseq buf start))))
              (if end
-                 (incf start end)
-                 (return nil))))
-          (t (return start)))))))
+                 (progn (incf start end) (incf count))
+                 (return (values nil count)))))
+          (t (return (values start count))))))))
 
 (defun %transfer-codings (value)
   "Transfer-Encoding VALUE as lower-case coding names, in header order."
@@ -266,7 +365,7 @@
           (setf (gethash "transfer-encoding" headers) "chunked")
           (remhash "transfer-encoding" headers)))))
 
-(defun make-response-accumulator (&key on-headers no-body-p)
+(defun make-response-accumulator (&key on-headers no-body-p limits)
   "Return (values http headers-ht body-vector finished-fn parser-fn set-body-fn
    headers-done-fn close-delimited-fn).
 
@@ -304,6 +403,11 @@
          (headers (make-hash-table :test #'equal))
          (body (make-array 0 :element-type '(unsigned-byte 8)
                              :adjustable t :fill-pointer 0))
+         (max-header (getf limits :max-response-header-octets))
+         (max-interim (getf limits :max-interim-responses))
+         (max-body (getf limits :max-response-body-octets))
+         ;; Octets of the head fed to the parser before its header block ended.
+         (head-octets 0)
          (finished nil)
          (headers-done nil)
          (close-delimited nil)
@@ -313,6 +417,9 @@
          (escape (list :callback-error))
          (body-fn
            (lambda (data start end)
+             (when (and max-body (> (+ (length body) (- end start)) max-body))
+               (%response-too-large :max-response-body-octets max-body
+                                    "body over the limit"))
              (loop for i from start below end
                    do (vector-push-extend (aref data i) body))))
          (parser nil))
@@ -350,7 +457,11 @@
              :finish-callback
              ;; A close-delimited body ends at EOF, not where the read did.
              (lambda () (unless close-delimited (setf finished t))))))
-    (labels ((feed (octets start end)
+    (labels ((check-head ()
+               (when (and max-header (not headers-done) (> head-octets max-header))
+                 (%response-too-large :max-response-header-octets max-header
+                                      "header block over the limit")))
+             (feed (octets start end)
                (cond
                  ((not close-delimited)
                   (funcall parser octets :start start :end end))
@@ -367,7 +478,10 @@
              (parse (octets &key (start 0) (end (length octets)))
                (cond
                  ((null prelude)
-                  (feed-guarded octets start end))
+                  (unless headers-done
+                    (incf head-octets (- end start)))
+                  (feed-guarded octets start end)
+                  (check-head))
                  ((= start end)
                   ;; EOF before a final status line: let the parser say so.
                   (let ((held (coerce (shiftf prelude nil) '(simple-array (unsigned-byte 8) (*)))))
@@ -377,10 +491,19 @@
                  (t
                   (loop for i from start below end
                         do (vector-push-extend (aref octets i) prelude))
-                  (let ((skip (%interim-prefix prelude)))
-                    (when skip
-                      (let ((held (coerce (shiftf prelude nil) '(simple-array (unsigned-byte 8) (*)))))
-                        (feed-guarded held skip (length held)))))))
+                  (multiple-value-bind (skip interim) (%interim-prefix prelude)
+                    (when (and max-interim (> interim max-interim))
+                      (%response-too-large :max-interim-responses max-interim
+                                           (format nil "~D interim (1xx) responses" interim)))
+                    (cond
+                      (skip
+                       (let ((held (coerce (shiftf prelude nil) '(simple-array (unsigned-byte 8) (*)))))
+                         (setf head-octets (length held))
+                         (feed-guarded held skip (length held))
+                         (check-head)))
+                      ((and max-header (> (length prelude) max-header))
+                       (%response-too-large :max-response-header-octets max-header
+                                            "header block over the limit"))))))
                finished))
       (values http headers body
               (lambda () finished)

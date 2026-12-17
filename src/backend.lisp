@@ -116,17 +116,37 @@
                         objects)))))
 
 (defun client-pool-tag (client)
-  "\"\" for a client without TLS options; otherwise a suffix that keeps its
-   pooled connections (made with its own context, checks and addresses)
-   apart from every other client's."
-  (%objects-pool-tag (loop for key in '(:tls-context :tls-peer-check :connect-to)
-                           for v = (client-tls-option client key)
-                           when v collect v)))
+  "\"\" for a client without TLS options that verifies certificates (the
+   default); otherwise a suffix that keeps its pooled connections (made
+   with its own context, checks, addresses or certificate check mode)
+   apart from every other client's. A connection opened with :VERIFY NIL
+   or :OPTIONAL is never handed to a client that verifies (#150)."
+  (let ((verify (if client (http-client-verify client) t)))
+    (concatenate 'string
+                 (%objects-pool-tag (loop for key in '(:tls-context :tls-peer-check :connect-to)
+                                          for v = (client-tls-option client key)
+                                          when v collect v))
+                 (if (member verify '(t :required))
+                     ""
+                     (format nil "|verify-~(~A~)" verify)))))
 
 (defun client-strict-tls-eof-p (client)
   "CLIENT's :STRICT-TLS-EOF, else *STRICT-TLS-EOF*."
   (let ((defaults (and client (http-client-defaults client))))
     (getf defaults :strict-tls-eof *strict-tls-eof*)))
+
+(defun %client-response-limits (client)
+  "CLIENT's response size limits (#154), a plist: each key from its :DEFAULTS
+   (NIL there: no limit), else the special variable."
+  (let ((defaults (and client (http-client-defaults client))))
+    (list :max-response-header-octets
+          (getf defaults :max-response-header-octets *max-response-header-octets*)
+          :max-interim-responses
+          (getf defaults :max-interim-responses *max-interim-responses*)
+          :max-response-body-octets
+          (getf defaults :max-response-body-octets *max-response-body-octets*)
+          :max-content-codings
+          (getf defaults :max-content-codings *max-content-codings*))))
 
 (defun make-async-backend ()
   "→ a new ASYNC-BACKEND. The content codings (chipz gzip / deflate, brotli,
@@ -387,6 +407,7 @@ reader never waits on a request that no longer runs.")
    instead of dozens of variables: CCL 1.14's arm64 compiler cannot compile
    a closure over 30 or more values (http-backend-async#101)."
   tls-opts   ; the client's TLS options, read once: (pool-tag context peer-check client)
+  limits     ; %CLIENT-RESPONSE-LIMITS, read once (#154)
   https
   verify
   handle
@@ -484,6 +505,7 @@ reader never waits on a request that no longer runs.")
                         (client-tls-option client :tls-peer-check)
                         client
                         carried)))
+          (setf (%ss-limits st) (%client-response-limits client))
           ;; The request's state lives in ST, not in closed-over variables:
           ;; CCL 1.14's arm64 compiler cannot compile a closure over 30 or
           ;; more values (http-backend-async#101). The names stay as before.
@@ -958,7 +980,7 @@ reader never waits on a request that no longer runs.")
                      (multiple-value-bind (app-stream headers**)
                          (apply-response-content-encoding
                           body-feed headers*
-                          :decompress (http-request-decompress request))
+                          :decompress (http-request-decompress request) :limits (%ss-limits st))
                        (deliver-stream
                         (make-hop-response
                          status headers** app-stream set-cookies final-url
@@ -974,7 +996,7 @@ reader never waits on a request that no longer runs.")
                    (multiple-value-bind (h hd b f p set-body headers-done-fn close-delimited)
                        (make-response-accumulator
                         :on-headers #'on-response-headers
-                        :no-body-p (string-equal (string method) "HEAD"))
+                        :no-body-p (string-equal (string method) "HEAD") :limits (%ss-limits st))
                      (declare (ignore headers-done-fn))
                      (setf http h hdrs hd body b finishedp f parse! p
                            set-body-fn set-body
@@ -1270,7 +1292,7 @@ reader never waits on a request that no longer runs.")
                             (apply-response-content-encoding
                              (coerce body '(simple-array (unsigned-byte 8) (*)))
                              hdrs
-                             :decompress (http-request-decompress request))
+                             :decompress (http-request-decompress request) :limits (%ss-limits st))
                           (follow-redirect status headers* body* set-cookies
                                            final-url))))))
                  (ragged-close-delimited-p ()
@@ -1295,7 +1317,7 @@ reader never waits on a request that no longer runs.")
                                   (apply-response-content-encoding
                                    (coerce body '(simple-array (unsigned-byte 8) (*)))
                                    hdrs
-                                   :decompress (http-request-decompress request))
+                                   :decompress (http-request-decompress request) :limits (%ss-limits st))
                                 (make-hop-response
                                  (fast-http:http-status http) headers* body*
                                  set-cookies final-url
@@ -1331,7 +1353,7 @@ reader never waits on a request that no longer runs.")
                    (multiple-value-bind (app-stream headers**)
                        (apply-response-content-encoding
                         body-feed headers*
-                        :decompress (http-request-decompress request))
+                        :decompress (http-request-decompress request) :limits (%ss-limits st))
                      (setf streamed-response
                            (make-hop-response
                             status headers** app-stream set-cookies
@@ -1362,7 +1384,18 @@ reader never waits on a request that no longer runs.")
                         (when h2-req-stream
                           (setf (h2-stream-hold-window-p h2-req-stream) t))))
                      (t
-                      (h2-buf-append h2-body-buf data start end))))
+                      ;; A body read whole stops at its limit (#154): fail this
+                      ;; request; the mux and its other streams go on.
+                      (let ((max (getf (%ss-limits st) :max-response-body-octets)))
+                        (cond
+                          ((async-request-canceled-p handle) nil)
+                          ((and max (> (+ (length h2-body-buf) (- end start)) max))
+                           (fail (make-condition 'http-response-too-large
+                                                 :limit-name :max-response-body-octets
+                                                 :limit max
+                                                 :detail "body over the limit"
+                                                 :message "body over the limit")))
+                          (t (h2-buf-append h2-body-buf data start end)))))))
                  (on-h2-end (h2-stream)
                    (setf h2-callback-finished-p t)
                    (let ((tr (h2-streaming-trailers-table h2-stream)))
@@ -1378,23 +1411,28 @@ reader never waits on a request that no longer runs.")
                           (async-body-eof body-feed))
                         (complete-request))
                        (t
-                        (multiple-value-bind (status headers*)
-                            (h2-streaming-status-headers h2-stream)
-                          (let ((set-cookies
-                                  (merge-response-cookies cookie-jar
-                                                          (quri:render-uri uri)
-                                                          headers*))
-                                (body* (copy-seq h2-body-buf)))
-                            (multiple-value-bind (body* headers*)
-                                (apply-response-content-encoding
-                                 (coerce body* '(simple-array (unsigned-byte 8) (*)))
-                                 headers*
-                                 :decompress (http-request-decompress request))
-                              (setf reuse-ok-p keep-alive-p)
-                              (follow-redirect status headers* body*
-                                               set-cookies
-                                               (quri:render-uri uri)
-                                               :trailers tr))))))))
+                        (unless (async-request-canceled-p handle)
+                          (handler-case
+                              (multiple-value-bind (status headers*)
+                                  (h2-streaming-status-headers h2-stream)
+                                (let ((set-cookies
+                                        (merge-response-cookies cookie-jar
+                                                                (quri:render-uri uri)
+                                                                headers*))
+                                      (body* (copy-seq h2-body-buf)))
+                                  (multiple-value-bind (body* headers*)
+                                      (apply-response-content-encoding
+                                       (coerce body* '(simple-array (unsigned-byte 8) (*)))
+                                       headers*
+                                       :decompress (http-request-decompress request) :limits (%ss-limits st))
+                                    (setf reuse-ok-p keep-alive-p)
+                                    (follow-redirect status headers* body*
+                                                     set-cookies
+                                                     (quri:render-uri uri)
+                                                     :trailers tr))))
+                            ;; over a limit (#154), an unknown coding: this request fails, the
+                            ;; mux's other streams go on
+                            (http-error (e) (fail e))))))))
                  (%body-pipe-p (x)
                    (let ((s (find-symbol (string '#:http-body-pipe-p) :http-protocol)))
                      (and s (fboundp s) (funcall s x))))
@@ -1725,6 +1763,11 @@ reader never waits on a request that no longer runs.")
                                 (fail (make-condition 'http-connection-error
                                                       :message "proxy CONNECT EOF"))))
                             (%connect-append recv-buf n)
+                            (let ((max (getf (%ss-limits st) :max-response-header-octets)))
+                              (when (and max (> (length connect-in) max)
+                                         (null (%header-block-end connect-in)))
+                                (%response-too-large :max-response-header-octets max
+                                                     "proxy CONNECT reply header block over the limit")))
                             (let ((hend (%header-block-end connect-in)))
                               (when hend
                                 (unless (connect-response-ok-p connect-in)

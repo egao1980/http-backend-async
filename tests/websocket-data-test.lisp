@@ -1,0 +1,236 @@
+(in-package #:http-backend-async/tests)
+
+;;;; The RFC 8441 WebSocket data path against a local origin (#152, #153):
+;;;; http2's threaded TLS server (tests/certs/origin.crt) with
+;;;; SETTINGS_ENABLE_CONNECT_PROTOCOL, a stream class that answers the
+;;;; Extended CONNECT with 200 and parses the client's frames with
+;;;; fast-websocket. The fixture reaches into the http2 server library (a
+;;;; third-party test dependency) for its connection and stream classes.
+
+(defstruct ws-fix
+  (lock (stack-concurrency:make-lock :name "ws-fix"))
+  (mode :echo)                          ; :echo or :record
+  (messages '())                        ; received, newest first
+  (pongs '())
+  (close nil)                           ; (code reason) of the client's Close
+  (ended nil)                           ; the client ended its stream
+  (stream nil)
+  (connection nil))
+
+(defvar *ws-fix* nil
+  "The running fixture's record (global: the server threads read it).")
+
+(defun %fixture-frame-size (buf end)
+  "Octets of the whole frame at the start of BUF[0:END], or NIL. The parser
+   gets whole frames: fast-websocket 0.1 drops the start of a frame split
+   across calls."
+  (when (>= end 2)
+    (let* ((b1 (aref buf 1))
+           (len7 (logand b1 #x7f))
+           (ext (case len7 (126 2) (127 8) (t 0))))
+      (when (>= end (+ 2 ext))
+        (let ((len (if (zerop ext)
+                       len7
+                       (loop with n = 0 for i from 2 below (+ 2 ext)
+                             do (setf n (+ (ash n 8) (aref buf i)))
+                             finally (return n)))))
+          (let ((size (+ 2 ext (if (logbitp 7 b1) 4 0) len)))
+            (and (<= size end) size)))))))
+
+(defclass ws-fixture-stream (http2/server::vanilla-server-stream)
+  ((parser :initform nil :accessor ws-fixture-parser)
+   (in :initform (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)
+       :reader ws-fixture-in)))
+
+(defclass ws-fixture-connection (http2/server::vanilla-server-connection)
+  ()
+  (:default-initargs :stream-class 'ws-fixture-stream))
+
+(defmethod http2/core::get-settings append ((connection ws-fixture-connection))
+  '((:enable-connect-protocol . 1)))
+
+(defmethod http2/core::add-header ((connection ws-fixture-connection) (stream ws-fixture-stream)
+                                   (name (eql :protocol)) value)
+  "RFC 8441 :protocol: the stock server stream refuses pseudo-headers it
+   does not know."
+  (declare (ignore value))
+  nil)
+
+(defun %ws-fix-write (frame)
+  "Send the WebSocket FRAME (octets) to the client on the fixture's stream,
+   in DATA frames of 16 KiB at most (the client's SETTINGS_MAX_FRAME_SIZE)."
+  (let ((fix *ws-fix*))
+    (loop for i from 0 below (length frame) by 16384
+          do (http2/core:write-data-frame (ws-fix-stream fix)
+                                          (subseq frame i (min (length frame) (+ i 16384)))
+                                          :end-stream nil))
+    (http2/core:flush-http2-data (ws-fix-connection fix))))
+
+(defun %ws-fix-frame (data type &key code)
+  "A server frame (not masked)."
+  (fast-websocket:compose-frame data :type type :code code :masking nil))
+
+(defun %ws-fix-parser (fix)
+  (fast-websocket:make-parser
+   (fast-websocket:make-ws)
+   :require-masking t
+   :max-length (* 64 1024 1024)
+   :message-callback
+   (lambda (msg)
+     (stack-concurrency:with-lock ((ws-fix-lock fix))
+       (push msg (ws-fix-messages fix)))
+     (when (eq (ws-fix-mode fix) :echo)
+       (%ws-fix-write (%ws-fix-frame msg (if (stringp msg) :text :binary)))))
+   :ping-callback
+   (lambda (payload)
+     (%ws-fix-write (%ws-fix-frame payload :pong)))
+   :pong-callback
+   (lambda (payload)
+     (stack-concurrency:with-lock ((ws-fix-lock fix))
+       (push payload (ws-fix-pongs fix))))
+   :close-callback
+   (lambda (reason &key code)
+     (stack-concurrency:with-lock ((ws-fix-lock fix))
+       (setf (ws-fix-close fix) (list code reason))))))
+
+(defmethod http2/core:process-end-headers :after ((connection ws-fixture-connection)
+                                                  (stream ws-fixture-stream))
+  (let ((fix *ws-fix*))
+    (setf (ws-fix-stream fix) stream
+          (ws-fix-connection fix) connection
+          (ws-fixture-parser stream) (%ws-fix-parser fix))
+    (http2/core:send-headers stream '((:status "200")) :end-stream nil)
+    (http2/core:flush-http2-data connection)))
+
+(defmethod http2/core:apply-data-frame ((stream ws-fixture-stream) data start end)
+  (let ((connection (http2/core:get-connection stream))
+        (in (ws-fixture-in stream)))
+    (loop for i from start below end do (vector-push-extend (aref data i) in))
+    (loop for size = (%fixture-frame-size in (fill-pointer in))
+          while (and size (ws-fixture-parser stream))
+          do (let ((frame (coerce (subseq in 0 size) '(simple-array (unsigned-byte 8) (*)))))
+               (replace in in :start2 size)
+               (decf (fill-pointer in) size)
+               (funcall (ws-fixture-parser stream) frame)))
+    ;; hand the credit back at once: the client may send far past 64 KiB
+    (when (> end start)
+      (http2/core:write-window-update-frame connection (- end start))
+      (http2/core:write-window-update-frame stream (- end start))
+      (http2/core:flush-http2-data connection))))
+
+(defmethod http2/core:peer-ends-http-stream ((stream ws-fixture-stream))
+  (setf (ws-fix-ended *ws-fix*) t))
+
+(defun call-with-ws-origin (fn &key (mode :echo))
+  "Run the WebSocket origin on a loopback port; call FN with its wss:// URL."
+  (setf *ws-fix* (make-ws-fix :mode mode))
+    (multiple-value-bind (server url)
+        (http2/server:start 0 :dispatcher 'http2/server:detached-tls-threaded-dispatcher
+                              :host "127.0.0.1"
+                              :connection-class 'ws-fixture-connection
+                              :certificate-file (%test-cert "origin.crt")
+                              :private-key-file (%test-cert "origin.key"))
+      (unwind-protect
+           (funcall fn (format nil "wss://127.0.0.1:~D/ws" (puri:uri-port url)))
+        (ignore-errors (http2/server:stop server)))))
+
+(defun %wait-for (predicate &optional (seconds 10))
+  "Poll PREDICATE until true or SECONDS pass → its value."
+  (loop with end = (+ (get-internal-real-time) (* seconds internal-time-units-per-second))
+        for v = (funcall predicate)
+        until (or v (> (get-internal-real-time) end))
+        do (sleep 0.02)
+        finally (return v)))
+
+(defmacro with-ws-connection ((conn received &key (mode :echo)) &body body)
+  "Connect to a fresh WebSocket origin; RECEIVED is a cons box holding the
+   client's received messages (newest first)."
+  `(if (not (member :http/2 (backend-ws-transports (make-async-backend))))
+       (skip "http2/fast-websocket unavailable")
+       (call-with-ws-origin
+        (lambda (url)
+          (with-no-bound-loop (hb)
+            (let* ((client (make-ws-client hb :transport :http/2 :verify nil))
+                   (,conn (ws-protocol:connect hb client url :transport :http/2))
+                   (,received (list '())))
+              (ws-protocol:on-event ,conn :message
+                                    (lambda (m) (push m (car ,received))))
+              (unwind-protect (progn ,@body)
+                (ignore-errors (ws-protocol:close-connection ,conn))))))
+        :mode ,mode)))
+
+(defun %octet-pattern (n seed)
+  (let ((v (make-array n :element-type '(unsigned-byte 8))))
+    (dotimes (i n v) (setf (aref v i) (mod (+ seed (* i 7)) 256)))))
+
+(deftest ws-large-binary-message-echoes-whole
+  "#152: a 200 KB message goes out whole, not only its first TLS record."
+  (with-ws-connection (conn received)
+    (let ((msg (%octet-pattern 200000 3)))
+      (ws-protocol:send-binary conn msg)
+      (ok (%wait-for (lambda () (car received)))
+          "the echo came back")
+      (ok (equalp msg (first (car received))) "octet for octet"))))
+
+(deftest ws-back-to-back-messages-are-not-overwritten
+  "#152: 50 messages of 20 KB sent at once all arrive, in order, whole."
+  (with-ws-connection (conn received)
+    (let ((msgs (loop for i below 50 collect (%octet-pattern 20000 i))))
+      (dolist (m msgs) (ws-protocol:send-binary conn m))
+      (ok (%wait-for (lambda () (= 50 (length (car received)))) 20)
+          (format nil "~D of 50 echoed" (length (car received))))
+      (ok (equalp msgs (reverse (car received))) "all whole, in order"))))
+
+(deftest ws-answers-ping-with-pong
+  "#153: a server Ping gets a Pong with the same payload."
+  (with-ws-connection (conn received)
+    (ok (eq :open (ws-protocol:ready-state conn)))
+    (%ws-fix-write (%ws-fix-frame (babel:string-to-octets "are-you-there") :ping))
+    (ok (%wait-for (lambda () (ws-fix-pongs *ws-fix*)))
+        "a Pong arrived")
+    (ok (equalp (babel:string-to-octets "are-you-there") (first (ws-fix-pongs *ws-fix*))))))
+
+(deftest ws-peer-close-is-answered-and-torn-down
+  "#153: after a server Close the client echoes it and closes its socket."
+  (with-ws-connection (conn received)
+    (let ((closed nil))
+      (ws-protocol:on-event conn :close
+                            (lambda (&key code reason)
+                              (setf closed (list code reason))))
+      (%ws-fix-write (%ws-fix-frame "going away" :close :code 1001))
+      (ok (%wait-for (lambda () (eq :closed (ws-protocol:ready-state conn))))
+          (format nil "ready-state ~S" (ws-protocol:ready-state conn)))
+      (ok (equal '(1001 "going away") closed) (format nil ":close event ~S" closed))
+      (ok (%wait-for (lambda () (ws-fix-close *ws-fix*)))
+          "the client echoed the Close")
+      (ok (eql 1001 (first (ws-fix-close *ws-fix*)))
+          (format nil "echoed code ~S" (ws-fix-close *ws-fix*))))))
+
+(deftest ws-close-sends-code-and-reason
+  "#153: CLOSE-CONNECTION :CODE :REASON reaches the server."
+  (with-ws-connection (conn received)
+    (ws-protocol:close-connection conn :code 4000 :reason "bye")
+    (ok (%wait-for (lambda () (ws-fix-close *ws-fix*)))
+        "the server saw a Close")
+    (ok (equal '(4000 "bye") (ws-fix-close *ws-fix*))
+        (format nil "got ~S" (ws-fix-close *ws-fix*)))))
+
+(deftest ws-message-over-the-limit-closes-with-1009
+  "#153: a message over *WS-MAX-MESSAGE-OCTETS* fires :ERROR, sends Close
+   1009 and closes the socket."
+  (let ((old *ws-max-message-octets*))
+    (setf *ws-max-message-octets* 1000)
+    (unwind-protect
+         (with-ws-connection (conn received)
+           (let ((errors '()))
+             (ws-protocol:on-event conn :error (lambda (e) (push e errors)))
+             (%ws-fix-write (%ws-fix-frame (%octet-pattern 5000 1) :binary))
+             (ok (%wait-for (lambda () (eq :closed (ws-protocol:ready-state conn))))
+                 (format nil "ready-state ~S" (ws-protocol:ready-state conn)))
+             (ok (null (car received)) "the message was not delivered")
+             (ok errors ":error fired")
+             (ok (%wait-for (lambda () (ws-fix-close *ws-fix*)))
+                 "the server got a Close")
+             (ok (eql 1009 (first (ws-fix-close *ws-fix*)))
+                 (format nil "code ~S" (ws-fix-close *ws-fix*)))))
+      (setf *ws-max-message-octets* old))))
