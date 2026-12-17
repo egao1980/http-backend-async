@@ -81,7 +81,10 @@
                                                     :message "test await timed out")
                                 done t)
                           (stop event-backend event-loop))))
-    (event-protocol:run event-backend event-loop :stop-when-idle nil)
+    (unless done
+      ;; a promise settled before the loop runs (a request refused at once):
+      ;; libev drops a STOP made before RUN, and the loop would run forever
+      (event-protocol:run event-backend event-loop :stop-when-idle nil))
     (when err (error err))
     result))
 
