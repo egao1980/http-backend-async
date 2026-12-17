@@ -94,6 +94,49 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.7.0
+
+Security and data-loss fixes from the 2026-12-17 review (cl-stack#892).
+
+- Pooled connections are kept apart by `:verify` (#150). A connection opened
+  by a `:verify nil` (or `:optional`) client is never handed to a client that
+  verifies: that client dials its own and checks the certificate.
+  `client-pool-tag` now carries the verify mode.
+- CR, LF or NUL in a header value, a header name or method that is not an
+  RFC 9110 token, or a space or control character in the request target
+  signals `http-protocol-error` before anything is sent (#151): HTTP/1.1,
+  HTTP/2, the proxy `CONNECT` and the WebSocket handshake. The message names
+  the header, never its value.
+- Response limits (#154), each a client `:defaults` key (NIL: no limit) with
+  a special variable as default:
+
+  | key | default |
+  |-----|---------|
+  | `:max-response-header-octets` | `*max-response-header-octets*`, 1 MiB (1xx responses and a proxy's CONNECT reply included) |
+  | `:max-interim-responses` | `*max-interim-responses*`, 16 |
+  | `:max-response-body-octets` | `*max-response-body-octets*`, 1 GiB; a body read whole, on the wire and decoded |
+  | `:max-content-codings` | `*max-content-codings*`, 5 (as curl and urllib3) |
+
+  Past one: `http-response-too-large` (an `http-protocol-error`;
+  `http-response-too-large-limit-name` names the key), and the connection
+  is closed. A `:want-stream t` body has no body limit.
+
+  ```lisp
+  (http:get url :client (http:make-http-client
+                         hb :defaults '(:max-response-body-octets 10000000)))
+  ```
+
+- WebSocket (RFC 8441) data path (#152, #153): a message over 16 KiB is
+  written whole (the fd stays armed for write until it is), frames sent
+  back to back queue behind each other instead of replacing the unsent
+  rest, a message split across reads arrives whole, and received data is
+  credited back (WINDOW_UPDATE). A server Ping gets a Pong. A peer Close is
+  echoed, fires `:close` with its code and reason, and the socket is closed.
+  `close-connection :code :reason` sends them and closes the socket on the
+  peer's Close or after `*ws-close-timeout*` (5 s). A frame the parser
+  refuses closes with its code (1002, 1007). One message (fragments
+  together) over `*ws-max-message-octets*` (64 MiB) closes with 1009.
+
 ## Fixes in 0.6.8
 
 - Windows (SBCL): a nonblocking connect no longer fails with "Socket error

@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.6.9"
+  :version "0.7.0"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -109,6 +109,10 @@
                (:file "soft-load-test")
                (:file "websocket-test")
                (:file "tls-options-test")
+               (:file "verify-pool-test")
+               (:file "request-head-test")
+               (:file "response-limits-test")
+               (:file "websocket-data-test")
                (:file "image-dump-test")
                (:file "live-test"))
   :perform (test-op (o c)
