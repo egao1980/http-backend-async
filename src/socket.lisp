@@ -4,7 +4,14 @@
 ;;; send on the descriptor (%POSIX-IO, #101).
 (eval-when (:compile-toplevel :load-toplevel :execute)
   #+(and (not sbcl) (not abcl) (not windows) (not win32) (not mswindows) (or darwin linux freebsd))
-  (pushnew :http-backend-async-posix-io *features*))
+  (pushnew :http-backend-async-posix-io *features*)
+  ;; Other Lisps on Windows (Miser, #163) read and write through Winsock on
+  ;; the SOCKET handle, as SBCL does (%WSA-IO).
+  #+(and (not sbcl) (not abcl) (or windows win32 mswindows))
+  (pushnew :http-backend-async-wsa-io *features*))
+
+#+http-backend-async-wsa-io
+(cffi:load-foreign-library "ws2_32.dll")
 
 ;;; Portable TCP via usocket (not an ASDF dep on sb-bsd-sockets / iolib).
 ;;; iolib is Unix-only; usocket covers Windows + unix.
@@ -77,7 +84,8 @@ CCL), so look the package up first."
   '((:sb-bsd-sockets "SOCKET-FILE-DESCRIPTOR") ; SBCL, ECL
     (:ccl "SOCKET-DEVICE")
     (:openmcl-socket "SOCKET-OS-FD")
-    (:comm "GET-FD-FROM-SOCKET"))         ; LispWorks
+    (:comm "GET-FD-FROM-SOCKET")          ; LispWorks
+    (:miser-socket "SOCKET-DESCRIPTOR"))  ; Miser (#163)
   "(package function-name) of each socket → OS descriptor reader SOCKET-FD
    tries, in order. ABCL has none (#65).")
 
@@ -100,12 +108,15 @@ CCL), so look the package up first."
 (defun set-socket-nonblocking (usock nonblocking)
   "Best-effort nonblocking mode for register-io I/O. SBCL through
    sb-bsd-sockets; other POSIX Lisps (CCL) set O_NONBLOCK on the descriptor,
-   which %POSIX-IO reads and writes (#101)."
+   which %POSIX-IO reads and writes (#101); other Lisps on Windows (Miser)
+   set FIONBIO on the SOCKET, which %WSA-IO reads and writes (#163)."
   (let* ((impl (%impl-socket usock))
          (setf-fn (%soft-setf :sb-bsd-sockets "NON-BLOCKING-MODE")))
     (if setf-fn
         (funcall (fdefinition setf-fn) nonblocking impl)
-        #+http-backend-async-posix-io (%set-fd-nonblocking (socket-fd usock) nonblocking)))
+        (progn
+          #+http-backend-async-posix-io (%set-fd-nonblocking (socket-fd usock) nonblocking)
+          #+http-backend-async-wsa-io (%wsa-set-nonblocking (socket-fd usock) nonblocking))))
   usock)
 
 (defun socket-byte-stream (usock)
@@ -478,6 +489,19 @@ send means the operation is not done yet: WSAEWOULDBLOCK, WSAEINPROGRESS,
 WSAEINTR, or 0 (the code was lost, #141)."
   (and (member code (list 0 +wsaewouldblock+ +wsaeintr+ +wsaeinprogress+)) t))
 
+#+http-backend-async-wsa-io
+(defun %wsa-set-nonblocking (handle nonblocking)
+  "Set or clear FIONBIO on the SOCKET HANDLE; a failure → HTTP-CONNECTION-ERROR."
+  (cffi:with-foreign-object (mode :uint32)
+    (setf (cffi:mem-ref mode :uint32) (if nonblocking 1 0))
+    (unless (zerop (cffi:foreign-funcall "ioctlsocket" :uintptr handle
+                                                       :uint32 #x8004667E ; FIONBIO
+                                                       :pointer mode :int))
+      (let ((err (cffi:foreign-funcall "WSAGetLastError" :int)))
+        (error 'http-connection-error
+               :message (format nil "ioctlsocket FIONBIO failed: ~a (~d)"
+                                (%wsa-error-name err) err))))))
+
 #+(and sbcl win32)
 (defun %wsa-connect (sock addr port)
   "connect nonblocking SB-BSD-SOCKETS socket SOCK to ADDR (4 or 16 octets)
@@ -501,12 +525,12 @@ and PORT through Winsock, reading WSAGetLastError right after (#141).
           (let ((err (cffi:foreign-funcall "WSAGetLastError" :int)))
             (if (%wsa-pending-code-p err) :pending err))))))
 
-#+(and sbcl win32)
+#+(or (and sbcl win32) http-backend-async-wsa-io)
 (defun %wsa-io (usock operation octets start end)
   "recv (OPERATION :RECV) into, or send (:SEND) from, OCTETS[START,END) on
 USOCK's SOCKET. → count (0 = EOF for :RECV), NIL for would-block; any other
 Winsock error → HTTP-CONNECTION-ERROR."
-  (let* ((handle (sb-bsd-sockets:socket-file-descriptor (%impl-socket usock)))
+  (let* ((handle (socket-fd usock))
          (len (- end start))
          (buf (if (and (typep octets '(simple-array (unsigned-byte 8) (*)))
                        (zerop start))
@@ -540,7 +564,7 @@ Winsock error → HTTP-CONNECTION-ERROR."
          (impl (%impl-socket usock))
          (send (%soft :sb-bsd-sockets "SOCKET-SEND")))
     (when (zerop len) (return-from socket-send-octets 0))
-    #+(and sbcl win32)
+    #+(or (and sbcl win32) http-backend-async-wsa-io)
     (return-from socket-send-octets (%wsa-io usock :send octets start end))
     #+http-backend-async-posix-io
     (return-from socket-send-octets (%posix-io usock :send octets start end))
@@ -584,7 +608,7 @@ Winsock error → HTTP-CONNECTION-ERROR."
 (defun socket-recv-octets (usock buffer)
   "Read into BUFFER. Returns byte count, 0 on EOF, NIL if would-block. A
    socket error (the peer reset it) → HTTP-CONNECTION-ERROR."
-  #+(and sbcl win32)
+  #+(or (and sbcl win32) http-backend-async-wsa-io)
   (return-from socket-recv-octets (%wsa-io usock :recv buffer 0 (length buffer)))
   #+http-backend-async-posix-io
   (return-from socket-recv-octets (%posix-io usock :recv buffer 0 (length buffer)))
@@ -636,7 +660,8 @@ Winsock error → HTTP-CONNECTION-ERROR."
    on a TLS socket, whose records the probe would consume."
   (if (or (not *probe-idle-sockets*)
           (and (null (%soft :sb-bsd-sockets "SOCKET-RECEIVE"))
-               (not (member :http-backend-async-posix-io *features*))))
+               (not (or (member :http-backend-async-posix-io *features*)
+                        (member :http-backend-async-wsa-io *features*)))))
       t
       (let ((probe (make-array 1 :element-type '(unsigned-byte 8))))
         (handler-case (null (socket-recv-octets usock probe))
