@@ -27,6 +27,19 @@
               (uiop:print-backtrace :stream s :count 80)))))
   (write-string "probe" stream))
 
+(defun %backtrace-probe-frame (marker)
+  (declare (notinline %backtrace-probe-frame))
+  (prog1 (with-output-to-string (s)
+           (uiop:print-backtrace :stream s :count 8))
+    (identity marker)))
+
+(defun %backtrace-shows-arguments-p ()
+  "True when this Lisp's backtraces print frame arguments. Miser's print only
+the function names (#163): there the frames carry no header values at all."
+  (and (search "backtrace-marker-163"
+               (%backtrace-probe-frame "backtrace-marker-163"))
+       t))
+
 (deftest secret-headers-reach-wire-but-not-frames
   (let ((seen nil))
     (setf *probe-trace* nil)
@@ -54,8 +67,8 @@
     (ok (equal (list (%bearer) +redact-token+) seen))
     ;; the frames that built the request printed the headers, redacted
     (ok (stringp *probe-trace*))
-    (ok (search "SECRET" *probe-trace*))
-    (ok (search "x-api-key" *probe-trace*))
+    (ok (or (not (%backtrace-shows-arguments-p)) (search "SECRET" *probe-trace*)))
+    (ok (or (not (%backtrace-shows-arguments-p)) (search "x-api-key" *probe-trace*)))
     (ok (%token-free-p *probe-trace*))))
 
 ;;; An upload whose source fails inside the event loop: record the backtrace
