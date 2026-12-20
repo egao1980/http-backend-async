@@ -84,15 +84,54 @@ CCL), so look the package up first."
   '((:sb-bsd-sockets "SOCKET-FILE-DESCRIPTOR") ; SBCL, ECL
     (:ccl "SOCKET-DEVICE")
     (:openmcl-socket "SOCKET-OS-FD")
-    (:comm "GET-FD-FROM-SOCKET")          ; LispWorks
-    (:miser-socket "SOCKET-DESCRIPTOR"))  ; Miser (#163)
+    (:comm "GET-FD-FROM-SOCKET"))         ; LispWorks
   "(package function-name) of each socket → OS descriptor reader SOCKET-FD
    tries, in order. ABCL has none (#65).")
+
+(defvar *socket-fd-holders*
+  '((:miser-socket "ACQUIRE-SOCKET-DESCRIPTOR" "RELEASE-SOCKET-DESCRIPTOR")) ; Miser (#166)
+  "(package acquire-name release-name) of each Lisp whose descriptor must be
+   held while in use: SOCKET-FD acquires it once per socket and CLOSE-SOCKET
+   releases it after the close, so the OS cannot reuse it while libuv polls.")
+
+(defvar *held-fds* (make-hash-table :test #'eq)
+  "usocket → (descriptor . release function), for descriptors SOCKET-FD holds.")
+
+(defvar *held-fds-lock* (stack-concurrency:make-lock :name "http-backend-async held fds"))
 
 (defun socket-fd-supported-p ()
   "True when this Lisp has a socket → OS descriptor reader, so
    http-backend-async can run here (not on ABCL, #65)."
-  (and (some (lambda (reader) (apply #'%soft reader)) *socket-fd-readers*) t))
+  (and (or (some (lambda (reader) (apply #'%soft reader)) *socket-fd-readers*)
+           (some (lambda (holder)
+                   (and (%soft (first holder) (second holder))
+                        (%soft (first holder) (third holder))))
+                 *socket-fd-holders*))
+       t))
+
+(defun %held-fd (usock impl)
+  "USOCK's descriptor through *SOCKET-FD-HOLDERS*, acquired on first use and
+   kept until CLOSE-SOCKET; NIL when no holder applies."
+  (stack-concurrency:with-lock (*held-fds-lock*)
+    (let ((held (gethash usock *held-fds*)))
+      (if held
+          (car held)
+          (loop for (package acquire release) in *socket-fd-holders*
+                for acquire-fn = (%soft package acquire)
+                for release-fn = (%soft package release)
+                  thereis (and acquire-fn release-fn
+                               (let ((fd (funcall acquire-fn impl)))
+                                 (setf (gethash usock *held-fds*)
+                                       (cons fd release-fn))
+                                 fd)))))))
+
+(defun %release-held-fd (usock)
+  "Release the descriptor SOCKET-FD holds for USOCK, if any."
+  (let ((held (stack-concurrency:with-lock (*held-fds-lock*)
+                (prog1 (gethash usock *held-fds*)
+                  (remhash usock *held-fds*)))))
+    (when held
+      (funcall (cdr held) (%impl-socket usock)))))
 
 (defun socket-fd (usock)
   "OS descriptor for event-protocol:register-io."
@@ -100,6 +139,7 @@ CCL), so look the package up first."
     (or (loop for (package name) in *socket-fd-readers*
               for fn = (%soft package name)
                 thereis (and fn (ignore-errors (funcall fn impl))))
+        (%held-fd usock impl)
         (if (socket-fd-supported-p)
             (error 'http-connection-error
                    :message "cannot extract socket fd for register-io")
@@ -646,7 +686,9 @@ Winsock error → HTTP-CONNECTION-ERROR."
 
 (defun close-socket (usock)
   (when usock
-    (ignore-errors (usocket:socket-close usock))))
+    (unwind-protect (ignore-errors (usocket:socket-close usock))
+      ;; After the close: a held descriptor is closed by its last release (#166).
+      (%release-held-fd usock))))
 
 (defvar *probe-idle-sockets* t
   "When T, SOCKET-IDLE-OPEN-P probes a pooled cleartext socket before reuse.
