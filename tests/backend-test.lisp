@@ -439,7 +439,8 @@
   (ok (socket-fd-supported-p) "this Lisp gives sockets an fd")
   #+abcl
   (ok (not (socket-fd-supported-p)))
-  (let ((http-backend-async::*socket-fd-readers* '(("NO-SUCH-PACKAGE-65" "SOCKET-FD"))))
+  (let ((http-backend-async::*socket-fd-readers* '(("NO-SUCH-PACKAGE-65" "SOCKET-FD")))
+        (http-backend-async::*socket-fd-holders* '()))
     (ok (not (socket-fd-supported-p)))
     (ok (signals (make-async-backend) 'unsupported-implementation))
     (let ((c (handler-case (make-async-backend) (error (e) e))))
@@ -452,3 +453,33 @@
                              (lambda (c) (use-value :fallback c))))
               (make-async-backend)))
         "USE-VALUE returns the caller's value")))
+
+;;; #166: a Lisp whose descriptor must be held (Miser) acquires it once per
+;;; socket in SOCKET-FD and releases it after CLOSE-SOCKET has closed.
+
+(defvar *held-fd-log* '())
+
+(defun %test-acquire-fd (impl)
+  (declare (ignore impl))
+  (push :acquire *held-fd-log*)
+  4242)
+
+(defun %test-release-fd (impl)
+  (declare (ignore impl))
+  (push :release *held-fd-log*)
+  nil)
+
+(deftest socket-fd-holds-the-descriptor-until-close
+  (let ((http-backend-async::*socket-fd-readers* '())
+        (http-backend-async::*socket-fd-holders*
+          '(("HTTP-BACKEND-ASYNC/TESTS" "%TEST-ACQUIRE-FD" "%TEST-RELEASE-FD")))
+        (*held-fd-log* '())
+        (usock (usocket:socket-listen "127.0.0.1" 0 :reuse-address t)))
+    (ok (socket-fd-supported-p) "a holder makes the Lisp supported")
+    (ok (eql 4242 (http-backend-async::socket-fd usock)))
+    (ok (eql 4242 (http-backend-async::socket-fd usock)) "the held one again")
+    (ok (equal '(:acquire) *held-fd-log*) "acquired once")
+    (http-backend-async::close-socket usock)
+    (ok (equal '(:release :acquire) *held-fd-log*) "released at close")
+    (http-backend-async::close-socket usock)
+    (ok (equal '(:release :acquire) *held-fd-log*) "released only once")))
