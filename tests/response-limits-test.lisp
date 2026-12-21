@@ -196,3 +196,61 @@
                           (= 100000 (length (response-body res))))
                      (format nil "at the limit (got ~A)" res)))))
         (ignore-errors (http2/server:stop server))))))
+
+(deftest blocking-send-carries-limit-specials
+  "A blocking SEND on the shared I/O group sees the caller's LET of each
+   response size limit special (#160)."
+  (flet ((raw-send (response)
+           (%call-with-raw-origin
+            response
+            (lambda (port)
+              (with-no-bound-loop (hb)
+                (unwind-protect
+                     (let ((client (make-http-client hb :pool nil :retry nil)))
+                       (handler-case
+                           (send hb client
+                                 (make-http-request
+                                  :method :get
+                                  :url (format nil "http://127.0.0.1:~D/" port)))
+                         (error (e) e)))
+                  (shutdown-io-groups)))))))
+    (testing "max-response-header-octets"
+      (let* ((pad (make-string 1000 :initial-element #\a))
+             (big-headers (apply #'%join-octets
+                                 (format nil "HTTP/1.1 200 OK~C~C" #\Return #\Newline)
+                                 (loop repeat 20
+                                       collect (format nil "X-Pad: ~A~C~C"
+                                                       pad #\Return #\Newline)))))
+        (let ((*max-response-header-octets* 8192))
+          (let ((res (raw-send big-headers)))
+            (ok (%too-large-p res :max-response-header-octets)
+                (format nil "got ~A" res))))))
+    (testing "max-interim-responses"
+      (let ((*max-interim-responses* 2))
+        (let ((res (raw-send
+                    (apply #'%join-octets
+                           (append (loop repeat 3
+                                         collect (%raw-head "HTTP/1.1 103 Early Hints"))
+                                   (list (%raw-head "HTTP/1.1 200 OK" "Content-Length: 2")
+                                         "ok"))))))
+          (ok (%too-large-p res :max-interim-responses)
+              (format nil "got ~A" res)))))
+    (testing "max-response-body-octets"
+      (let ((*max-response-body-octets* 50000))
+        (let ((res (raw-send
+                    (%join-octets (%raw-head "HTTP/1.1 200 OK" "Content-Length: 100000")
+                                  (make-array 100000 :element-type '(unsigned-byte 8)
+                                                     :initial-element 65)))))
+          (ok (%too-large-p res :max-response-body-octets)
+              (format nil "got ~A" res)))))
+    (testing "max-content-codings"
+      (let* ((body (%gzip-times (babel:string-to-octets "ok") 3))
+             (reply (%join-octets
+                     (%raw-head "HTTP/1.1 200 OK"
+                                "Content-Encoding: gzip, gzip, gzip"
+                                (format nil "Content-Length: ~D" (length body)))
+                     body)))
+        (let ((*max-content-codings* 2))
+          (let ((res (raw-send reply)))
+            (ok (%too-large-p res :max-content-codings)
+                (format nil "got ~A" res))))))))

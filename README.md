@@ -94,6 +94,13 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.7.5
+
+- A blocking `send` on the shared I/O group now carries the caller's `let`
+  of the response size limit specials (`*max-response-header-octets*`,
+  `*max-interim-responses*`, `*max-response-body-octets*`,
+  `*max-content-codings*`) to the I/O thread (#160).
+
 ## Fixes in 0.7.4
 
 - Exit hook (`shutdown-io-groups`) goes through `process-protocol:add-exit-hook`
@@ -319,8 +326,9 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   as before; restarts the caller sees (`tls-ragged-eof-error`'s `continue`)
   are established on the caller's thread. Specials a request reads when it
   starts (`*default-connection-pool*`, `*strict-tls-eof*`, `*pool-idle-limit*`,
-  the h2 limits, …) are the caller's values; one read later from an I/O
-  callback is the I/O thread's global value.
+  the response size limit specials, the h2 limits, …) are the caller's
+  values; one read later from an I/O callback is the I/O thread's global
+  value.
 - A caller unwound while it waits (an interrupt, a `throw`) cancels its
   request on the loop. Closing the client fails requests in flight and
   waiting with `http-client-closed-error` (not retried). If the I/O thread
