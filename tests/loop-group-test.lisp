@@ -232,6 +232,12 @@
         (ok (%wait-until (lambda () (= threads-before (length (%io-threads)))) 5)
             "every I/O thread ended")))))
 
+(deftest shutdown-is-a-process-exit-hook
+  "The exit hook is registered through process-protocol on every Lisp."
+  (ok (process-protocol:exit-hooks-supported-p))
+  (ok (member 'shutdown-io-groups (process-protocol:exit-hooks) :test #'eql)
+      "shutdown-io-groups runs at exit through process-protocol"))
+
 (deftest loop-group-bench
   "Prints requests/s for 8 caller threads by group size (the data behind
    DEFAULT-IO-THREADS). Asserts only that every request succeeded."
