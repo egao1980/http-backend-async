@@ -37,41 +37,43 @@
      (307 :post "x=1" "POST" "x=1")
      (308 :put "x=1" "PUT" "x=1"))
   (setf *redirect-hops-seen* nil)
-  (with-http-fixture (#'%redirect-method-handler)
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((res (%await-promise
-                  (apply #'request-async method
-                         (fixture-url (format nil "/~D" status))
-                         (when content (list :content content)))
-                  eb el)))
-        (ok (= 200 (response-status res))
-            (format nil "~D ~A: final status ~D" status method (response-status res)))
-        (ok (equal (list want-method "/target" want-content) (first *redirect-hops-seen*))
-            (format nil "~D ~A: the target saw ~S" status method (first *redirect-hops-seen*)))
-        (ok (= (if (eq method :head) 0 2) (length (response-body res)))
-            (format nil "~D ~A: response body ~S" status method (response-body res)))))))
+  (let ((*http-fixture-handler* #'%redirect-method-handler)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((res (await (apply #'request-async method
+                                 (fixture-url (format nil "/~D" status))
+                                 (when content (list :content content))) :timeout 5.0)))
+          (ok (= 200 (response-status res))
+              (format nil "~D ~A: final status ~D" status method (response-status res)))
+          (ok (equal (list want-method "/target" want-content) (first *redirect-hops-seen*))
+              (format nil "~D ~A: the target saw ~S" status method (first *redirect-hops-seen*)))
+          (ok (= (if (eq method :head) 0 2) (length (response-body res)))
+              (format nil "~D ~A: response body ~S" status method (response-body res))))))))
 
 (deftest redirect-refuses-to-resend-a-streamed-upload
   "A redirect that keeps the body cannot send a streamed upload again: its
    octets are gone, so the hop fails at once. A multipart upload has a known
    length; only a chunked one was refused, and the hop went out with a
    Content-Length and no body."
-  (with-http-fixture (#'%redirect-method-handler)
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((err (handler-case
-                     (progn
-                       (%await-promise
-                        (post-async (fixture-url "/307")
-                                    :files `(("upload" . ,(make-http-file
-                                                           "x=1" :filename "a.txt"))))
-                        eb el :timeout 3)
-                       nil)
-                   (error (e) e))))
-        (ok (typep err 'http-error) (format nil "got ~S" err))
-        (ok (and err (search "replay" (princ-to-string err)))
-            (format nil "the hop failed with: ~A" err))))))
+  (let ((*http-fixture-handler* #'%redirect-method-handler)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((err (handler-case
+                       (progn
+                         (await (post-async (fixture-url "/307")
+                                            :files `(("upload" . ,(make-http-file
+                                                                   "x=1" :filename "a.txt")))) :timeout 3)
+                         nil)
+                     (error (e) e))))
+          (ok (typep err 'http-error) (format nil "got ~S" err))
+          (ok (and err (search "replay" (princ-to-string err)))
+              (format nil "the hop failed with: ~A" err)))))))
 
 (defun %same-origin-redirect-handler (method path headers body)
   "/a → 302 to /b, /b → 200 \"b\"; both say Keep-Alive: timeout=7."
@@ -86,20 +88,22 @@
 
 (deftest same-origin-redirect-reuses-the-connection
   (let ((http-protocol:*default-connection-pool* nil))
-    (with-http-fixture (#'%same-origin-redirect-handler :keep-alive t)
-      (with-async-test (eb el hb)
-        (let* ((pool (make-lru-connection-pool :max-size 4))
-               (client (make-http-client hb :pool pool))
-               (res (%await-promise (get-async (fixture-url "/a") :client client)
-                                    eb el)))
-          (ok (= 200 (response-status res)))
-          (ok (string= "b" (%body-text res)))
-          (ok (= 1 (length (response-history res))))
-          (ok (= 2 *fixture-request-count*))
-          (ok (= 1 *fixture-accept-count*)
-              (format nil "~D connections accepted for /a → /b on one keep-alive origin"
-                      *fixture-accept-count*))
-          (pool-clear pool))))))
+    (let ((*http-fixture-handler* #'%same-origin-redirect-handler)
+          (*http-fixture-keep-alive* t))
+      (with-fixture (fixture http-fixture)
+        (declare (ignore fixture))
+        (with-async-test (eb el hb)
+          (let* ((pool (make-lru-connection-pool :max-size 4))
+                 (client (make-http-client hb :pool pool))
+                 (res (await (get-async (fixture-url "/a") :client client) :timeout 5.0)))
+            (ok (= 200 (response-status res)))
+            (ok (string= "b" (%body-text res)))
+            (ok (= 1 (length (response-history res))))
+            (ok (= 2 *fixture-request-count*))
+            (ok (= 1 *fixture-accept-count*)
+                (format nil "~D connections accepted for /a → /b on one keep-alive origin"
+                        *fixture-accept-count*))
+            (pool-clear pool)))))))
 
 (defun %pooled-connections (pool)
   "Every connection idle in POOL, an LRU-CONNECTION-POOL: (key . connection)."
@@ -114,27 +118,28 @@
    with the redirect response's Keep-Alive timeout and its own scheme."
   (let ((http-protocol:*default-connection-pool* nil))
     (multiple-value-bind (other-port thread) (%one-shot-server "other")
-      (with-http-fixture ((lambda (method path headers body)
-                            (declare (ignore method path headers body))
-                            (values 302
-                                    (list (cons "location"
-                                                (format nil "http://127.0.0.1:~D/x"
-                                                        other-port))
-                                          (cons "keep-alive" "timeout=7"))
-                                    (babel:string-to-octets "go")))
-                          :keep-alive t)
-        (with-async-test (eb el hb)
-          (let* ((pool (make-lru-connection-pool :max-size 4))
-                 (client (make-http-client hb :pool pool))
-                 (res (%await-promise (get-async (fixture-url "/away") :client client)
-                                      eb el))
-                 (pooled (%pooled-connections pool))
-                 (conn (cdr (first pooled))))
-            (ok (string= "other" (%body-text res)))
-            (ok (= 1 (length pooled)) (format nil "pooled after the hop: ~S" pooled))
-            (ok (and conn (eql 7 (http-backend-async::async-conn-idle-timeout conn)))
-                "the pooled connection keeps the redirect response's Keep-Alive timeout")
-            (ok (and conn (not (http-backend-async::async-conn-https-p conn)))
-                "the pooled connection is the http:// origin's")
-            (pool-clear pool))))
+      (let ((*http-fixture-handler* (lambda (method path headers body)
+                                      (declare (ignore method path headers body))
+                                      (values 302
+                                              (list (cons "location"
+                                                          (format nil "http://127.0.0.1:~D/x"
+                                                                  other-port))
+                                                    (cons "keep-alive" "timeout=7"))
+                                              (babel:string-to-octets "go"))))
+            (*http-fixture-keep-alive* t))
+        (with-fixture (fixture http-fixture)
+          (declare (ignore fixture))
+          (with-async-test (eb el hb)
+            (let* ((pool (make-lru-connection-pool :max-size 4))
+                   (client (make-http-client hb :pool pool))
+                   (res (await (get-async (fixture-url "/away") :client client) :timeout 5.0))
+                   (pooled (%pooled-connections pool))
+                   (conn (cdr (first pooled))))
+              (ok (string= "other" (%body-text res)))
+              (ok (= 1 (length pooled)) (format nil "pooled after the hop: ~S" pooled))
+              (ok (and conn (eql 7 (http-backend-async::async-conn-idle-timeout conn)))
+                  "the pooled connection keeps the redirect response's Keep-Alive timeout")
+              (ok (and conn (not (http-backend-async::async-conn-https-p conn)))
+                  "the pooled connection is the http:// origin's")
+              (pool-clear pool)))))
       (stack-concurrency:join-thread thread))))

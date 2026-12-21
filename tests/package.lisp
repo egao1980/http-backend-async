@@ -1,6 +1,7 @@
 (defpackage #:http-backend-async/tests
   (:use #:cl
         #:rove
+        #:rove-fixtures
         #:http-protocol
         #:http
         #:http-backend-async)
@@ -16,4 +17,7 @@
                 #:make-event-loop
                 #:stop
                 #:defer
-                #:sleep*))
+                #:sleep*)
+  (:import-from #:event-protocol/promises
+                #:await
+                #:await-timeout))

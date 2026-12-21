@@ -223,8 +223,7 @@
                    :defaults defaults)))
       (loop for url in urls
             for res = (handler-case
-                          (%await-promise (get-async url :client client) eb el
-                                          :timeout 10)
+                          (await (get-async url :client client) :timeout 10)
                         (error (e) e))
             collect res
             until (typep res 'condition)))))

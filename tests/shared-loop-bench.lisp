@@ -129,9 +129,11 @@
   (dolist (c (stack-concurrency:with-lock ((mt-lock origin)) (mt-conns origin)))
     (ignore-errors (usocket:socket-close c))))
 
-(defmacro with-mt-origin ((var) &body body)
-  `(let ((,var (%mt-start)))
-     (unwind-protect (progn ,@body) (%mt-stop ,var))))
+(deffixture mt-origin ()
+  "A thread-per-connection keep-alive origin for the blocking-request tests."
+  (let ((origin (%mt-start)))
+    (yield origin)
+    (%mt-stop origin)))
 
 (defun %mt-url (origin path)
   (format nil "http://127.0.0.1:~D~A" (mt-port origin) path))
@@ -223,6 +225,6 @@
     ;; a cold start: the shared group, when there is one (#105), starts over
     (let ((shutdown (find-symbol "SHUTDOWN-IO-GROUPS" :http-backend-async)))
       (when shutdown (funcall shutdown)))
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (ok (= 900 (%bench-best hb origin 1 300)))
       (ok (= 2400 (%bench-best hb origin 8 100))))))

@@ -43,26 +43,27 @@ the function names (#163): there the frames carry no header values at all."
 (deftest secret-headers-reach-wire-but-not-frames
   (let ((seen nil))
     (setf *probe-trace* nil)
-    (with-http-fixture ((lambda (method path headers body)
-                          (declare (ignore method path body))
-                          (setf seen (list (cdr (assoc "authorization" headers
-                                                       :test #'string-equal))
-                                           (cdr (assoc "x-api-key" headers
-                                                       :test #'string-equal))))
-                          (values 200 '(("content-type" . "text/plain"))
-                                  (babel:string-to-octets "ok"))))
-      (with-async-test (eb el hb)
-        (declare (ignore hb))
-        (let ((res (%await-promise
-                    (post-async (fixture-url "/v1/chat")
-                                :content "{}"
-                                :auth (list :bearer (make-secret +redact-token+))
-                                :headers (list (cons "x-api-key"
-                                                     (make-secret +redact-token+))
-                                               (cons "x-probe"
-                                                     (make-instance 'trace-probe))))
-                    eb el)))
-          (ok (= 200 (response-status res))))))
+    (let ((*http-fixture-handler* (lambda (method path headers body)
+                                    (declare (ignore method path body))
+                                    (setf seen (list (cdr (assoc "authorization" headers
+                                                                 :test #'string-equal))
+                                                     (cdr (assoc "x-api-key" headers
+                                                                 :test #'string-equal))))
+                                    (values 200 '(("content-type" . "text/plain"))
+                                            (babel:string-to-octets "ok"))))
+          (*http-fixture-keep-alive* nil))
+      (with-fixture (fixture http-fixture)
+        (declare (ignore fixture))
+        (with-async-test (eb el hb)
+          (declare (ignore hb))
+          (let ((res (await (post-async (fixture-url "/v1/chat")
+                                        :content "{}"
+                                        :auth (list :bearer (make-secret +redact-token+))
+                                        :headers (list (cons "x-api-key"
+                                                             (make-secret +redact-token+))
+                                                       (cons "x-probe"
+                                                             (make-instance 'trace-probe)))) :timeout 5.0)))
+            (ok (= 200 (response-status res)))))))
     ;; the server got the real values
     (ok (equal (list (%bearer) +redact-token+) seen))
     ;; the frames that built the request printed the headers, redacted
@@ -97,23 +98,24 @@ the function names (#163): there the frames carry no header values at all."
 
 (deftest failing-request-condition-and-frames-are-token-free
   (setf *upload-trace* nil)
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((err nil))
-        (handler-case
-            (%await-promise
-             (post-async (fixture-url "/echo")
-                         :content (make-instance 'failing-upload)
-                         :auth (list :bearer +redact-token+)
-                         :headers (list (cons "x-api-key" +redact-token+)
-                                        (cons "cookie" +redact-token+)))
-             eb el)
-          (error (e) (setf err e)))
-        (ok (typep err 'http-error))
-        (ok (%token-free-p (format nil "~A ~S" err err)))
-        (ok (stringp *upload-trace*))
-        (ok (%token-free-p *upload-trace*))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((err nil))
+          (handler-case
+              (await (post-async (fixture-url "/echo")
+                                 :content (make-instance 'failing-upload)
+                                 :auth (list :bearer +redact-token+)
+                                 :headers (list (cons "x-api-key" +redact-token+)
+                                                (cons "cookie" +redact-token+))) :timeout 5.0)
+            (error (e) (setf err e)))
+          (ok (typep err 'http-error))
+          (ok (%token-free-p (format nil "~A ~S" err err)))
+          (ok (stringp *upload-trace*))
+          (ok (%token-free-p *upload-trace*)))))))
 
 (deftest backend-keeps-secrets
   (ok (backend-keeps-secrets-p (make-async-backend))))

@@ -46,9 +46,8 @@
      (with-async-test (eb el hb)
        (let ((client (make-http-client hb :pool nil :retry nil :defaults defaults)))
          (handler-case
-             (%await-promise (get-async (format nil "http://127.0.0.1:~D/" port)
-                                        :client client :want-stream want-stream)
-                             eb el :timeout 10)
+             (await (get-async (format nil "http://127.0.0.1:~D/" port)
+                               :client client :want-stream want-stream) :timeout 10)
            (error (e) e)))))))
 
 (defun %too-large-p (res name)
@@ -136,26 +135,28 @@
       (ok (%ok-response-p res) (format nil "limit 6 (got ~A)" res)))))
 
 (deftest response-over-a-limit-is-not-pooled
-  (with-http-fixture ((lambda (method path headers body)
-                        (declare (ignore method headers body))
-                        (values 200 '(("content-type" . "text/plain"))
-                                (babel:string-to-octets
-                                 (if (string= path "/big")
-                                     (make-string 5000 :initial-element #\a)
-                                     "ok"))))
-                      :keep-alive t)
-    (with-async-test (eb el hb)
-      (let ((client (make-http-client hb :pool (make-lru-connection-pool) :retry nil
-                                         :defaults '(:max-response-body-octets 1000))))
-        (flet ((run (path)
-                 (handler-case (%await-promise (get-async (fixture-url path) :client client) eb el)
-                   (error (e) e))))
-          (ok (%ok-response-p (run "/small")))
-          (ok (%too-large-p (run "/big") :max-response-body-octets))
-          (ok (%ok-response-p (run "/small")))
-          (ok (= 2 *fixture-accept-count*)
-              (format nil "a new connection after the refused body (~D accepted)"
-                      *fixture-accept-count*)))))))
+  (let ((*http-fixture-handler* (lambda (method path headers body)
+                                  (declare (ignore method headers body))
+                                  (values 200 '(("content-type" . "text/plain"))
+                                          (babel:string-to-octets
+                                           (if (string= path "/big")
+                                               (make-string 5000 :initial-element #\a)
+                                               "ok")))))
+        (*http-fixture-keep-alive* t))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (let ((client (make-http-client hb :pool (make-lru-connection-pool) :retry nil
+                                           :defaults '(:max-response-body-octets 1000))))
+          (flet ((run (path)
+                   (handler-case (await (get-async (fixture-url path) :client client) :timeout 5.0)
+                     (error (e) e))))
+            (ok (%ok-response-p (run "/small")))
+            (ok (%too-large-p (run "/big") :max-response-body-octets))
+            (ok (%ok-response-p (run "/small")))
+            (ok (= 2 *fixture-accept-count*)
+                (format nil "a new connection after the refused body (~D accepted)"
+                        *fixture-accept-count*))))))))
 
 (http2/server:define-exact-handler "/http-backend-async/h2-limit"
     (lambda (connection stream)
@@ -185,8 +186,7 @@
                                                          :pool (make-lru-connection-pool)
                                                          :defaults (list :max-response-body-octets limit))))
                         (handler-case
-                            (%await-promise (get-async target :client client :accept-encoding nil)
-                                            eb el :timeout 10)
+                            (await (get-async target :client client :accept-encoding nil) :timeout 10)
                           (error (e) e)))))
                (let ((res (run 50000)))
                  (ok (%too-large-p res :max-response-body-octets) (format nil "got ~A" res)))

@@ -11,15 +11,17 @@
 (defun %bad-request-outcome (method path headers)
   "Send METHOD PATH (on the fixture) with HEADERS → (values condition-or-response
    requests-the-fixture-saw)."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignorable hb))
-      (let ((res (handler-case
-                     (%await-promise (request-async method (fixture-url path)
-                                                    :headers headers :max-redirects 0)
-                                     eb el)
-                   (error (e) e))))
-        (values res *fixture-request-count*)))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignorable hb))
+        (let ((res (handler-case
+                       (await (request-async method (fixture-url path)
+                                             :headers headers :max-redirects 0) :timeout 5.0)
+                     (error (e) e))))
+          (values res *fixture-request-count*))))))
 
 (deftest-parametrize request-head-refuses-control-characters
     ((what method path headers)

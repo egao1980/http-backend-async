@@ -115,10 +115,23 @@
 (defstruct (%fixture-proxy (:conc-name %fp-))
   kind listener thread (stop nil))
 
-(defun %start-fixture-proxy (kind routes log)
-  "A loopback proxy of KIND (:http plain, :https TLS) answering ROUTES, one
-   connection at a time, until %STOP-FIXTURE-PROXY."
-  (let* ((listener (usocket:socket-listen "127.0.0.1" 0
+(defvar *fixture-proxy-kind* :http
+  "Proxy kind the next FIXTURE-PROXY setup serves: :HTTP plain, :HTTPS TLS.")
+
+(defvar *fixture-proxy-routes* nil
+  "Routes the next FIXTURE-PROXY setup answers.")
+
+(defvar *fixture-proxy-log* nil
+  "Hop log the next FIXTURE-PROXY setup writes.")
+
+(deffixture fixture-proxy ()
+  "A loopback proxy of *FIXTURE-PROXY-KIND* (:http plain, :https TLS)
+   answering *FIXTURE-PROXY-ROUTES* and logging to *FIXTURE-PROXY-LOG*, one
+   connection at a time until teardown. Yields the proxy."
+  (let* ((kind *fixture-proxy-kind*)
+         (routes *fixture-proxy-routes*)
+         (log *fixture-proxy-log*)
+         (listener (usocket:socket-listen "127.0.0.1" 0
                                           :reuse-address t
                                           :element-type '(unsigned-byte 8)))
          (proxy (make-%fixture-proxy :kind kind :listener listener)))
@@ -141,18 +154,16 @@
                           (when conn
                             (ignore-errors (usocket:socket-close conn)))))))
            :name (format nil "proxy-redirect-fixture-~(~A~)" kind)))
-    proxy))
-
-(defun %stop-fixture-proxy (proxy &key (seconds 10))
-  (setf (%fp-stop proxy) t)
-  (let ((deadline (+ (get-internal-real-time)
-                     (* seconds internal-time-units-per-second))))
-    (loop while (and (stack-concurrency:thread-alive-p (%fp-thread proxy))
-                     (< (get-internal-real-time) deadline))
-          do (sleep 0.02)))
-  (when (stack-concurrency:thread-alive-p (%fp-thread proxy))
-    (ignore-errors (stack-concurrency:destroy-thread (%fp-thread proxy))))
-  (ignore-errors (usocket:socket-close (%fp-listener proxy))))
+    (yield proxy)
+    (setf (%fp-stop proxy) t)
+    (let ((deadline (+ (get-internal-real-time)
+                       (* 10 internal-time-units-per-second))))
+      (loop while (and (stack-concurrency:thread-alive-p (%fp-thread proxy))
+                       (< (get-internal-real-time) deadline))
+            do (sleep 0.02)))
+    (when (stack-concurrency:thread-alive-p (%fp-thread proxy))
+      (ignore-errors (stack-concurrency:destroy-thread (%fp-thread proxy))))
+    (ignore-errors (usocket:socket-close (%fp-listener proxy)))))
 
 (defun %fixture-proxy-url (proxy)
   (format nil "~(~A~)://user:secret@127.0.0.1:~D"
@@ -177,31 +188,32 @@
    → (values response-or-condition hops errors), hops oldest first."
   (let* ((routes (remove-if-not #'second chain))
          (log (make-%hop-log))
-         (plain (%start-fixture-proxy :http routes log))
-         (tls (%start-fixture-proxy :https routes log))
          (res nil))
-    (unwind-protect
-         (setf res
-               (with-async-test (eb el hb)
-                 (let ((client (make-http-client
-                                hb
-                                :proxy (ecase proxies
-                                         (:http (%fixture-proxy-url plain))
-                                         (:https (%fixture-proxy-url tls))
-                                         (:per-scheme
-                                          (list (cons "http" (%fixture-proxy-url plain))
-                                                (cons "https" (%fixture-proxy-url tls)))))
-                                :verify nil
-                                :pool nil)))
-                   (handler-case
-                       (%await-promise (get-async (first (first chain))
-                                                  :client client
-                                                  :auth +origin-credentials+
-                                                  :cookies (%origin-cookie-jar))
-                                       eb el :timeout 15)
-                     (error (e) e)))))
-      (%stop-fixture-proxy plain)
-      (%stop-fixture-proxy tls))
+    (let ((*fixture-proxy-routes* routes)
+          (*fixture-proxy-log* log))
+      (let ((*fixture-proxy-kind* :http))
+        (with-fixture (plain fixture-proxy)
+          (let ((*fixture-proxy-kind* :https))
+            (with-fixture (tls fixture-proxy)
+              (setf res
+                    (with-async-test (eb el hb)
+                      (let ((client (make-http-client
+                                     hb
+                                     :proxy (ecase proxies
+                                              (:http (%fixture-proxy-url plain))
+                                              (:https (%fixture-proxy-url tls))
+                                              (:per-scheme
+                                               (list (cons "http" (%fixture-proxy-url plain))
+                                                     (cons "https" (%fixture-proxy-url tls)))))
+                                     :verify nil
+                                     :pool nil)))
+                        (handler-case
+                            (await (get-async (first (first chain))
+                                              :client client
+                                              :auth +origin-credentials+
+                                              :cookies (%origin-cookie-jar))
+                                   :timeout 15)
+                          (error (e) e))))))))))
     (values res (reverse (%log-hops log)) (reverse (%log-errors log)))))
 
 (defun %hop-proxy-kind (proxies url)

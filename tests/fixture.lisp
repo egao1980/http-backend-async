@@ -61,35 +61,8 @@
          (let ((*http-backend* ,http-backend-var))
            ,@body)))))
 
-(defun %await-promise (promise event-backend event-loop &key (timeout 5.0))
-  "Run EVENT-LOOP until PROMISE finishes or TIMEOUT. Returns response or signals."
-  (let ((result nil)
-        (err nil)
-        (done nil))
-    (blackbird:catcher
-      (blackbird:attach promise
-                        (lambda (v)
-                          (setf result v done t)
-                          (stop event-backend event-loop)))
-      (error (e)
-        (setf err e done t)
-        (stop event-backend event-loop)))
-    (sleep* event-backend event-loop timeout
-            :callback (lambda ()
-                        (unless done
-                          (setf err (make-condition 'http-timeout-error
-                                                    :message "test await timed out")
-                                done t)
-                          (stop event-backend event-loop))))
-    (unless done
-      ;; a promise settled before the loop runs (a request refused at once):
-      ;; libev drops a STOP made before RUN, and the loop would run forever
-      (event-protocol:run event-backend event-loop :stop-when-idle nil))
-    (when err (error err))
-    result))
-
 (defun %await-stream-promise (promise event-backend event-loop &key (timeout 5.0))
-  "Like %AWAIT-PROMISE but keep the loop running while a worker slurps RESPONSE-BODY.
+  "Like AWAIT but keep the loop running while a worker slurps RESPONSE-BODY.
    Returns (values response body-octets)."
   (let ((result nil)
         (octets nil)
@@ -308,20 +281,32 @@
         collect (subseq string start (or pos (length string)))
         while pos))
 
-(defun start-http-fixture (&key (host "127.0.0.1") (handler nil) (keep-alive nil))
-  (when *fixture-thread*
-    (stop-http-fixture))
-  ;; SETF (not dynamic bind): fixture thread must see the same value.
-  (setf *fixture-handler* handler
-        *fixture-keep-alive* keep-alive
-        *fixture-accept-count* 0
-        *fixture-request-count* 0
-        *fixture-close-count* 0)
-  (let* ((server (usocket:socket-listen host 0
+(defvar *http-fixture-host* "127.0.0.1"
+  "Host the next HTTP-FIXTURE setup listens on.")
+
+(defvar *http-fixture-handler* nil
+  "Handler the next HTTP-FIXTURE setup serves (see *FIXTURE-HANDLER*).")
+
+(defvar *http-fixture-keep-alive* nil
+  "Keep-alive mode the next HTTP-FIXTURE setup uses.")
+
+(deffixture http-fixture ()
+  "A loopback HTTP/1.1 origin. Setup reads *HTTP-FIXTURE-HOST*,
+   *HTTP-FIXTURE-HANDLER* and *HTTP-FIXTURE-KEEP-ALIVE*; yields its port."
+  (let* ((host *http-fixture-host*)
+         (handler *http-fixture-handler*)
+         (keep-alive *http-fixture-keep-alive*)
+         (server (usocket:socket-listen host 0
                                         :reuseaddress t
                                         :element-type '(unsigned-byte 8)))
          (port (usocket:get-local-port server)))
-    (setf *fixture-socket* server
+    ;; SETF (not dynamic bind): fixture thread must see the same value.
+    (setf *fixture-handler* handler
+          *fixture-keep-alive* keep-alive
+          *fixture-accept-count* 0
+          *fixture-request-count* 0
+          *fixture-close-count* 0
+          *fixture-socket* server
           *fixture-port* port
           *fixture-thread*
           (stack-concurrency:make-thread
@@ -355,30 +340,20 @@
                    (error ()
                      (unless (current-p) (return)))))))
            :name "http-backend-async-fixture"))
-    port))
-
-(defun stop-http-fixture ()
-  "Stop the fixture and wait (at most 2 s) for its thread to end, so it
-   cannot touch the next fixture's counters (#136)."
-  (let ((s *fixture-socket*)
-        (thread *fixture-thread*))
-    (setf *fixture-socket* nil
-          *fixture-port* nil
-          *fixture-handler* nil
-          *fixture-keep-alive* nil
-          *fixture-thread* nil)
-    (when s (ignore-errors (usocket:socket-close s)))
-    (when (and thread (stack-concurrency:thread-alive-p thread))
-      (ignore-errors (stack-concurrency:destroy-thread thread))
-      (loop repeat 400
-            while (stack-concurrency:thread-alive-p thread)
-            do (sleep 0.005)))))
+    (yield port)
+    (let ((s *fixture-socket*)
+          (thread *fixture-thread*))
+      (setf *fixture-socket* nil
+            *fixture-port* nil
+            *fixture-handler* nil
+            *fixture-keep-alive* nil
+            *fixture-thread* nil)
+      (when s (ignore-errors (usocket:socket-close s)))
+      (when (and thread (stack-concurrency:thread-alive-p thread))
+        (ignore-errors (stack-concurrency:destroy-thread thread))
+        (loop repeat 400
+              while (stack-concurrency:thread-alive-p thread)
+              do (sleep 0.005))))))
 
 (defun fixture-url (path)
   (format nil "http://127.0.0.1:~A~A" *fixture-port* path))
-
-(defmacro with-http-fixture ((&optional handler &key keep-alive) &body body)
-  `(progn
-     (start-http-fixture :handler ,handler :keep-alive ,keep-alive)
-     (unwind-protect (progn ,@body)
-       (stop-http-fixture))))

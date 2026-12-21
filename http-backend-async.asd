@@ -1,10 +1,10 @@
 (defsystem "http-backend-async"
-  :version "0.7.2"
+  :version "0.7.3"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "http-protocol" "0.7.3")
-               (:version "event-protocol" "0.4.0")
+  :depends-on ((:version "http-protocol" "0.10.0")
+               (:version "event-protocol" "0.7.3")
                "ws-protocol"
                (:version "http-encoding-chipz" "0.1.2")
                "quri"
@@ -63,7 +63,9 @@
   :in-order-to ((test-op (test-op "http-backend-async/tests"))))
 
 (defsystem "http-backend-async/tests"
-  :depends-on ("http-backend-async" "rove" "babel" "concurrency-protocol" "usocket" "ws-protocol"
+  :depends-on ("http-backend-async" "event-protocol/promises" "rove"
+               (:version "rove-fixtures" "0.1.1")
+               "babel" "concurrency-protocol" "usocket" "ws-protocol"
                "trivial-gray-streams"
                ;; encoded-stream-test: br next to gzip, and the flushed fixtures
                "http-encoding-brotli" "compression-protocol/testing"

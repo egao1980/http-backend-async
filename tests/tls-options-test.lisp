@@ -82,8 +82,7 @@
                                        :defaults (list* :connect-to '(("dns.test" "127.0.0.1"))
                                                         defaults))))
       (handler-case
-          (%await-promise (get-async (format nil "https://dns.test:~D/" port) :client client)
-                          eb el :timeout 10)
+          (await (get-async (format nil "https://dns.test:~D/" port) :client client) :timeout 10)
         (error (e) e)))))
 
 (deftest tls-context-and-connect-to
@@ -111,9 +110,8 @@
                                              :defaults (list :tls-context ctx
                                                              :connect-to '(("wrong.test" "127.0.0.1"))))))
                              (handler-case
-                                 (%await-promise (get-async (format nil "https://wrong.test:~D/" port)
-                                                            :client client)
-                                                 eb el :timeout 10)
+                                 (await (get-async (format nil "https://wrong.test:~D/" port)
+                                                   :client client) :timeout 10)
                                (error (e) e))))))))
              (ok (typep res 'tls-verify-error) (format nil "got ~A" res)))
         (cl+ssl:ssl-ctx-free ctx))))))

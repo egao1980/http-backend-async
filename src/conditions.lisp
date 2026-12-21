@@ -74,55 +74,6 @@ streamed (:want-stream) body, which the caller already holds."))
       :report "Accept the body read so far as complete."
       t)))
 
-;;; Response size limits (#154).
-
-(defvar *max-response-header-octets* (* 1024 1024)
-  "Default for a client made without :MAX-RESPONSE-HEADER-OCTETS in
-   :DEFAULTS: the most octets a response header block (interim 1xx responses
-   included, and a proxy's CONNECT reply) may take. NIL: no limit.")
-
-(defvar *max-interim-responses* 16
-  "Default for :MAX-INTERIM-RESPONSES: the most 1xx responses (100
-   Continue, 103 Early Hints) before the final one. NIL: no limit.")
-
-(defvar *max-response-body-octets* (* 1024 1024 1024)
-  "Default for :MAX-RESPONSE-BODY-OCTETS: the most octets a body read whole
-   (not :WANT-STREAM) may hold, on the wire and again once its content
-   codings are decoded. NIL: no limit. A streamed body has no limit: the
-   caller reads what it wants.")
-
-(defvar *max-content-codings* 5
-  "Default for :MAX-CONTENT-CODINGS: the most codings Content-Encoding and
-   Transfer-Encoding together may stack on a body (curl and urllib3 allow
-   5). NIL: no limit.")
-
-(define-condition http-response-too-large (http-protocol-error)
-  ((limit-name :initarg :limit-name :initform nil
-               :reader http-response-too-large-limit-name
-               :documentation "Which limit: :MAX-RESPONSE-HEADER-OCTETS,
-:MAX-INTERIM-RESPONSES, :MAX-RESPONSE-BODY-OCTETS or :MAX-CONTENT-CODINGS,
-the client :DEFAULTS key that sets it.")
-   (limit :initarg :limit :initform nil :reader http-response-too-large-limit
-          :documentation "The limit's value.")
-   (detail :initarg :detail :initform nil :reader http-response-too-large-detail
-           :documentation "What went over it, in words."))
-  (:report (lambda (c s)
-             (format s "HTTP response over the limit ~S ~D~@[: ~A~]"
-                     (http-response-too-large-limit-name c)
-                     (http-response-too-large-limit c)
-                     (http-response-too-large-detail c))))
-  (:documentation
-   "A response went over one of the client's size limits (header block, 1xx
-    count, body read whole, decoded body, stacked codings). Signalled before
-    the octets past the limit are kept; the connection is closed, not pooled.
-    Raise the limit with the client's :DEFAULTS key named by
-    HTTP-RESPONSE-TOO-LARGE-LIMIT-NAME (NIL: no limit), or its special
-    variable, or ask for :WANT-STREAM T."))
-
-(defun %response-too-large (limit-name limit what)
-  (error 'http-response-too-large :limit-name limit-name :limit limit
-                                  :detail what :message what))
-
 ;;; Shared I/O loop (#105).
 
 (define-condition http-client-closed-error (http-connection-error)
@@ -138,8 +89,7 @@ the client :DEFAULTS key that sets it.")
           :documentation "The condition that ended the I/O thread, or NIL."))
   (:default-initargs :message "the client's I/O thread ended")
   (:report (lambda (c s)
-             ;; not exported by http-protocol yet (http-protocol#72)
-             (format s "~A~@[: ~A~]" (http-protocol::http-error-message c)
+             (format s "~A~@[: ~A~]" (http-error-message c)
                      (io-loop-error-cause c))))
   (:documentation
    "The I/O thread of an ASYNC-IO-GROUP ended while this request ran on it.

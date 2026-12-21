@@ -42,9 +42,14 @@
                                   #\Return #\Newline (cdr step) #\Return #\Newline)))
     (%drip-write stream (format nil "0~C~C~C~C" #\Return #\Newline #\Return #\Newline))))
 
-(defun call-with-drip-origin (script fn)
-  (setf *drip-accepts* 0)
-  (let* ((server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t
+(defvar *drip-origin-script* nil
+  "Script the next DRIP-ORIGIN setup serves.")
+
+(deffixture drip-origin ()
+  "A loopback chunked drip origin answering its *DRIP-ORIGIN-SCRIPT*
+   (seconds . text) pairs; yields the /drip URL."
+  (let* ((script *drip-origin-script*)
+         (server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t
                                                       :element-type '(unsigned-byte 8)))
          (port (usocket:get-local-port server))
          (thread
@@ -63,13 +68,11 @@
                        :name "drip-conn"))
                   (error () (return)))))
             :name "drip-origin")))
-    (unwind-protect (funcall fn (format nil "http://127.0.0.1:~D/drip" port))
-      (ignore-errors (usocket:socket-close server))
-      (when (stack-concurrency:thread-alive-p thread)
-        (ignore-errors (stack-concurrency:destroy-thread thread))))))
-
-(defmacro with-drip-origin ((url-var script) &body body)
-  `(call-with-drip-origin ,script (lambda (,url-var) ,@body)))
+    (setf *drip-accepts* 0)
+    (yield (format nil "http://127.0.0.1:~D/drip" port))
+    (ignore-errors (usocket:socket-close server))
+    (when (stack-concurrency:thread-alive-p thread)
+      (ignore-errors (stack-concurrency:destroy-thread thread)))))
 
 (defun %steady (n seconds)
   "N chunks, SECONDS apart: `data: tN` lines."
@@ -117,25 +120,27 @@
   ;; never silent for the 1 s read timeout.
   (with-async-test (eb el hb)
     (declare (ignore eb el hb))
-    (with-drip-origin (url (%steady 10 0.3))
-      (let ((res (%sync url '(:connect 2 :read 1) :want-stream want-stream)))
-        (ok (= 200 (response-status res)))
-        (ok (equal (%steady-text 10)
-                   (babel:octets-to-string (response-body res) :encoding :utf-8)))))))
+    (let ((*drip-origin-script* (%steady 10 0.3)))
+      (with-fixture (url drip-origin)
+        (let ((res (%sync url '(:connect 2 :read 1) :want-stream want-stream)))
+          (ok (= 200 (response-status res)))
+          (ok (equal (%steady-text 10)
+                     (babel:octets-to-string (response-body res) :encoding :utf-8))))))))
 
 (deftest total-timeout-still-caps-the-attempt
   ;; A bare number is :TOTAL, as before: the same stream dies at 1.5 s.
   (with-async-test (eb el hb)
     (declare (ignore eb el hb))
-    (with-drip-origin (url (%steady 10 0.3))
-      (multiple-value-bind (c secs)
-          (%timeout-condition (lambda () (%sync url 1.5 :want-stream t)))
-        (ok (typep c 'http-timeout-error))
-        (ok (< secs 3.0) (format nil "failed after ~,2F s" secs)))
-      (multiple-value-bind (c secs)
-          (%timeout-condition (lambda () (%sync url '(:read 1 :total 1.5) :want-stream t)))
-        (ok (typep c 'http-timeout-error) "an explicit :total next to :read")
-        (ok (< secs 3.0) (format nil "failed after ~,2F s" secs))))))
+    (let ((*drip-origin-script* (%steady 10 0.3)))
+      (with-fixture (url drip-origin)
+        (multiple-value-bind (c secs)
+            (%timeout-condition (lambda () (%sync url 1.5 :want-stream t)))
+          (ok (typep c 'http-timeout-error))
+          (ok (< secs 3.0) (format nil "failed after ~,2F s" secs)))
+        (multiple-value-bind (c secs)
+            (%timeout-condition (lambda () (%sync url '(:read 1 :total 1.5) :want-stream t)))
+          (ok (typep c 'http-timeout-error) "an explicit :total next to :read")
+          (ok (< secs 3.0) (format nil "failed after ~,2F s" secs)))))))
 
 (deftest-parametrize read-timeout-fails-a-silent-stream
     ((want-stream)
@@ -144,18 +149,19 @@
   ;; Two chunks, then 6 s of silence: a 1 s read timeout fails in about 1.5 s.
   (with-async-test (eb el hb)
     (declare (ignore eb el hb))
-    (with-drip-origin (url (list (cons 0.1 "data: a")
-                                 (cons 0.2 "data: b")
-                                 (cons 6 nil)))
-      (multiple-value-bind (c secs)
-          ;; a connect limit far above the read limit (30 s vs 1 s, as
-          ;; llm-protocol-openai sends): the read limit still rules
-          (%timeout-condition (lambda () (%sync url '(:connect 30 :read 1)
-                                                :want-stream want-stream)))
-        (ok (typep c 'http-timeout-error))
-        (ok (and c (search "read timed out" (princ-to-string c)))
-            (format nil "~A" c))
-        (ok (< 0.9 secs 4.0) (format nil "failed after ~,2F s" secs))))))
+    (let ((*drip-origin-script* (list (cons 0.1 "data: a")
+                                      (cons 0.2 "data: b")
+                                      (cons 6 nil))))
+      (with-fixture (url drip-origin)
+        (multiple-value-bind (c secs)
+            ;; a connect limit far above the read limit (30 s vs 1 s, as
+            ;; llm-protocol-openai sends): the read limit still rules
+            (%timeout-condition (lambda () (%sync url '(:connect 30 :read 1)
+                                                  :want-stream want-stream)))
+          (ok (typep c 'http-timeout-error))
+          (ok (and c (search "read timed out" (princ-to-string c)))
+              (format nil "~A" c))
+          (ok (< 0.9 secs 4.0) (format nil "failed after ~,2F s" secs)))))))
 
 (deftest read-timeout-is-not-retried-for-post
   ;; http-protocol HTTP-RETRY: only idempotent methods are retried
@@ -163,27 +169,28 @@
   ;; a GET is.
   (with-async-test (eb el hb)
     (declare (ignore eb el hb))
-    (with-drip-origin (url (list (cons 0.1 "data: a") (cons 4 nil)))
-      (let ((retry (make-http-retry :total 2 :backoff-factor 0)))
-        (ok (typep (%timeout-condition
-                    (lambda () (%sync url '(:read 0.5) :method :post :retry retry
-                                                       :want-stream t)))
-                   'http-timeout-error))
-        (ok (= 1 *drip-accepts*) (format nil "POST connections: ~D" *drip-accepts*))
-        (setf *drip-accepts* 0)
-        (ok (typep (%timeout-condition
-                    (lambda () (%sync url '(:read 0.5) :method :get :retry retry)))
-                   'http-timeout-error))
-        (ok (= 3 *drip-accepts*) (format nil "GET connections: ~D" *drip-accepts*))
-        ;; #70: a live :WANT-STREAM body has reached the caller once SEND
-        ;; returns, so a timeout while it streams is the reader's, not retried.
-        (setf *drip-accepts* 0)
-        (ok (typep (%timeout-condition
-                    (lambda () (%sync url '(:read 0.5) :method :get :retry retry
-                                                       :want-stream t)))
-                   'http-timeout-error))
-        (ok (= 1 *drip-accepts*)
-            (format nil "streamed GET connections: ~D" *drip-accepts*))))))
+    (let ((*drip-origin-script* (list (cons 0.1 "data: a") (cons 4 nil))))
+      (with-fixture (url drip-origin)
+        (let ((retry (make-http-retry :total 2 :backoff-factor 0)))
+          (ok (typep (%timeout-condition
+                      (lambda () (%sync url '(:read 0.5) :method :post :retry retry
+                                                         :want-stream t)))
+                     'http-timeout-error))
+          (ok (= 1 *drip-accepts*) (format nil "POST connections: ~D" *drip-accepts*))
+          (setf *drip-accepts* 0)
+          (ok (typep (%timeout-condition
+                      (lambda () (%sync url '(:read 0.5) :method :get :retry retry)))
+                     'http-timeout-error))
+          (ok (= 3 *drip-accepts*) (format nil "GET connections: ~D" *drip-accepts*))
+          ;; #70: a live :WANT-STREAM body has reached the caller once SEND
+          ;; returns, so a timeout while it streams is the reader's, not retried.
+          (setf *drip-accepts* 0)
+          (ok (typep (%timeout-condition
+                      (lambda () (%sync url '(:read 0.5) :method :get :retry retry
+                                                         :want-stream t)))
+                     'http-timeout-error))
+          (ok (= 1 *drip-accepts*)
+              (format nil "streamed GET connections: ~D" *drip-accepts*)))))))
 
 (deftest connect-timeout-applies-to-setup-only
   ;; A routable-nowhere address never answers the SYN: the :connect limit
@@ -286,12 +293,13 @@
   ;; whole answer.
   (with-async-test (eb el hb)
     (declare (ignore eb el hb))
-    (with-drip-origin (url (loop repeat 5 collect (cons 1 "x")))
-      (multiple-value-bind (res secs)
-          (let ((start (get-internal-real-time)))
-            (values (%sync url '(:connect 2 :read 1.5) :want-stream t)
-                    (%elapsed-since start)))
-        (ok (= 200 (response-status res)))
-        (ok (equal "xxxxx" (babel:octets-to-string (response-body res)
-                                                   :encoding :utf-8)))
-        (ok (> secs 4.5) (format nil "the stream ran ~,2F s, past 1.5 s" secs))))))
+    (let ((*drip-origin-script* (loop repeat 5 collect (cons 1 "x"))))
+      (with-fixture (url drip-origin)
+        (multiple-value-bind (res secs)
+            (let ((start (get-internal-real-time)))
+              (values (%sync url '(:connect 2 :read 1.5) :want-stream t)
+                      (%elapsed-since start)))
+          (ok (= 200 (response-status res)))
+          (ok (equal "xxxxx" (babel:octets-to-string (response-body res)
+                                                     :encoding :utf-8)))
+          (ok (> secs 4.5) (format nil "the stream ran ~,2F s, past 1.5 s" secs)))))))
