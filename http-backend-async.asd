@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.7.3"
+  :version "0.7.4"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -16,6 +16,7 @@
                (:feature :windows "sysinfo-backend-windows")
                "alexandria"
                (:version "concurrency-protocol" "0.1.0")
+               (:version "process-protocol" "0.8.0")
                "trivial-gray-streams"
                "trivial-garbage"
                "cffi"

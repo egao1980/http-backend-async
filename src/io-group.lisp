@@ -669,13 +669,13 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
 ;;; At exit, and before the image is saved (#114): SBCL will not save with
 ;;; an I/O thread running. The saved image starts a new shared group with
 ;;; its first blocking request; a client's own group stays closed.
-;;; uiop:dump-image saves through the Lisp's own save, so these hooks cover
-;;; both ways to save on SBCL and CCL.
-#+sbcl (progn
-         (pushnew 'shutdown-io-groups sb-ext:*exit-hooks*)
-         (pushnew 'shutdown-io-groups sb-ext:*save-hooks*))
-#+ccl (progn
-        (pushnew 'shutdown-io-groups ccl:*lisp-cleanup-functions*)
-        (pushnew 'shutdown-io-groups ccl:*save-exit-functions*))
+;;; Exit goes through process-protocol on every Lisp; save hooks stay per
+;;; Lisp (uiop:dump-image saves through the Lisp's own save).
+(when (process-protocol:exit-hooks-supported-p)
+  (process-protocol:add-exit-hook 'shutdown-io-groups))
+
+#+sbcl (pushnew 'shutdown-io-groups sb-ext:*save-hooks*)
+
+#+ccl (pushnew 'shutdown-io-groups ccl:*save-exit-functions*)
 
 #-(or sbcl ccl) (uiop:register-image-dump-hook 'shutdown-io-groups)

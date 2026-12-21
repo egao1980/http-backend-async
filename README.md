@@ -94,6 +94,12 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.7.4
+
+- Exit hook (`shutdown-io-groups`) goes through `process-protocol:add-exit-hook`
+  instead of SBCL/CCL-only native hooks (#145), so it runs on CCL, ECL and ABCL
+  as well. Save hooks stay per Lisp.
+
 ## Changes in 0.7.3
 
 - Response size limits come from `http-protocol` ≥ 0.8.0 (#159): the
