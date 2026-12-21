@@ -986,7 +986,9 @@ reader never waits on a request that no longer runs.")
                    (multiple-value-bind (h hd b f p set-body headers-done-fn close-delimited)
                        (make-response-accumulator
                         :on-headers #'on-response-headers
-                        :no-body-p (string-equal (string method) "HEAD") :limits (%ss-limits st))
+                        :no-body-p (string-equal (string method) "HEAD")
+                        :streamed-body-p want-stream-p
+                        :limits (%ss-limits st))
                      (declare (ignore headers-done-fn))
                      (setf http h hdrs hd body b finishedp f parse! p
                            set-body-fn set-body
