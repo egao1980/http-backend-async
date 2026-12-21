@@ -55,6 +55,10 @@
     http-protocol:*default-proxy-config*
     http-protocol:*http-backend*
     http-protocol:*http-client*
+    http-protocol:*max-response-header-octets*
+    http-protocol:*max-interim-responses*
+    http-protocol:*max-response-body-octets*
+    http-protocol:*max-content-codings*
     *async-body-queue-limit*
     *strict-tls-eof*
     *pool-idle-limit*
