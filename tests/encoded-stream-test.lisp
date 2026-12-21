@@ -32,10 +32,19 @@
       (error ()
         (setf (gate-origin-write-failed-at origin) (%gate-seconds origin))))))
 
-(defun call-with-encoded-origin (fn chunks coding)
-  "Like CALL-WITH-GATE-ORIGIN: one connection, served by %ENCODED-SERVE. The
-   listener and the serving thread end before this returns."
-  (let* ((origin (make-gate-origin))
+(defvar *encoded-origin-chunks* nil
+  "Chunks the next ENCODED-ORIGIN setup serves.")
+
+(defvar *encoded-origin-coding* nil
+  "Content-Encoding the next ENCODED-ORIGIN setup names.")
+
+(deffixture encoded-origin ()
+  "Like the gate origin: one connection served by %ENCODED-SERVE. Setup
+   reads *ENCODED-ORIGIN-CHUNKS* and *ENCODED-ORIGIN-CODING*; yields the
+   GATE-ORIGIN."
+  (let* ((chunks *encoded-origin-chunks*)
+         (coding *encoded-origin-coding*)
+         (origin (make-gate-origin))
          (server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t
                                                       :element-type '(unsigned-byte 8)))
          (port (usocket:get-local-port server))
@@ -51,12 +60,12 @@
                 (error () nil)))
             :name "encoded-sse-origin")))
     (setf (gate-origin-url origin) (format nil "http://127.0.0.1:~D/sse" port))
-    (unwind-protect (funcall fn origin)
-      ;; an unacked gate times out in 3 s; then the thread ends
-      (%wait-until (lambda () (not (stack-concurrency:thread-alive-p thread))) 15)
-      (ignore-errors (usocket:socket-close server))
-      (when (stack-concurrency:thread-alive-p thread)
-        (ignore-errors (stack-concurrency:destroy-thread thread))))))
+    (yield origin)
+    ;; an unacked gate times out in 3 s; then the thread ends
+    (%wait-until (lambda () (not (stack-concurrency:thread-alive-p thread))) 15)
+    (ignore-errors (usocket:socket-close server))
+    (when (stack-concurrency:thread-alive-p thread)
+      (ignore-errors (stack-concurrency:destroy-thread thread)))))
 
 (deftest-parametrize encoded-sse-delivers-each-event-before-the-next-is-sent
     ((coding fixture)
@@ -65,39 +74,38 @@
      ("br" :br))
   (with-async-test (eb el hb)
     (declare (ignore eb el hb))
-    (call-with-encoded-origin
-     (lambda (origin)
-       (let* ((res (%sync-live (gate-origin-url origin) '(:connect 5 :read 5)))
-              (events (mapcar (lambda (e) (string-right-trim '(#\Newline)
-                                                             (babel:octets-to-string e)))
-                              compression-protocol/testing:*paced-events*))
-              (seen '()))
-         (ok (= 200 (response-status res)))
-         (let ((s (body-stream res)))
-           (unwind-protect
-                (loop for line = (%read-lf-line s)
-                      while line
-                      when (plusp (length line))
-                        do (push (cons line (%gate-seconds origin)) seen)
-                           (stack-concurrency:signal-semaphore (gate-origin-gate origin)))
-             (close (response-body res))))
-         (setf seen (nreverse seen))
-         (ok (equal events (mapcar #'car seen))
-             (format nil "~A: the three events, decoded" coding))
-         (ok (zerop (gate-origin-stalls origin))
-             (format nil "~A: each event reached the reader before the next was sent (~D stalls)"
-                     coding (gate-origin-stalls origin)))
-         (let ((sent (reverse (gate-origin-sent origin))))
-           ;; event 1 is stamped before its ack and block 2 after it, so the
-           ;; times may be equal on a coarse clock, never reversed
-           (ok (and (second seen) (second sent)
-                    (<= (cdr (first seen)) (cdr (second sent))))
-               (format nil "~A: event 1 read at ~,3F s, block 2 sent at ~,3F s"
-                       coding (cdr (first seen)) (cdr (second sent)))))
-         (ok (%wait-until (lambda () (null (%pump-threads))) 3)
-             "the pump ends with the body")))
-     (compression-protocol/testing:flushed-chunks fixture)
-     coding)))
+    (let ((*encoded-origin-chunks* (compression-protocol/testing:flushed-chunks fixture))
+          (*encoded-origin-coding* coding))
+      (with-fixture (origin encoded-origin)
+        (let* ((res (%sync-live (gate-origin-url origin) '(:connect 5 :read 5)))
+               (events (mapcar (lambda (e) (string-right-trim '(#\Newline)
+                                                              (babel:octets-to-string e)))
+                               compression-protocol/testing:*paced-events*))
+               (seen '()))
+          (ok (= 200 (response-status res)))
+          (let ((s (body-stream res)))
+            (unwind-protect
+                 (loop for line = (%read-lf-line s)
+                       while line
+                       when (plusp (length line))
+                         do (push (cons line (%gate-seconds origin)) seen)
+                            (stack-concurrency:signal-semaphore (gate-origin-gate origin)))
+              (close (response-body res))))
+          (setf seen (nreverse seen))
+          (ok (equal events (mapcar #'car seen))
+              (format nil "~A: the three events, decoded" coding))
+          (ok (zerop (gate-origin-stalls origin))
+              (format nil "~A: each event reached the reader before the next was sent (~D stalls)"
+                      coding (gate-origin-stalls origin)))
+          (let ((sent (reverse (gate-origin-sent origin))))
+            ;; event 1 is stamped before its ack and block 2 after it, so the
+            ;; times may be equal on a coarse clock, never reversed
+            (ok (and (second seen) (second sent)
+                     (<= (cdr (first seen)) (cdr (second sent))))
+                (format nil "~A: event 1 read at ~,3F s, block 2 sent at ~,3F s"
+                        coding (cdr (first seen)) (cdr (second sent)))))
+          (ok (%wait-until (lambda () (null (%pump-threads))) 3)
+              "the pump ends with the body"))))))
 
 (defun %drip-encoded (accept-encoding)
   "httpbingo /drip (3 octets over 3 s) with ACCEPT-ENCODING: the response

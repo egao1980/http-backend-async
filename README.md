@@ -94,6 +94,16 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Changes in 0.7.3
+
+- Response size limits come from `http-protocol` ≥ 0.8.0 (#159): the
+  condition, specials and capped decoding are the protocol's; this backend
+  reads them with `client-response-limit`. `http-error-message` is read as a
+  public export (#168, `http-protocol` ≥ 0.10.0).
+- Tests use `event-protocol/promises:await` (#158) and `rove-fixtures` named
+  fixtures (#165); floors are `event-protocol` ≥ 0.7.3 and
+  `event-backend-libev` ≥ 0.2.6.
+
 ## Fixes in 0.7.0
 
 Security and data-loss fixes from the 2026-12-17 review (cl-stack#892).
@@ -315,9 +325,9 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   `send-async` uses the bound loop. A blocking `send` from a callback on the
   I/O thread is refused (`http-error`): use `send-async` there.
 - An event backend without `wake-call` gets a loop per call, as before.
-  Needs `event-protocol` ≥ 0.4.0 and `event-backend-libuv` ≥ 0.2.6.
-  Several I/O threads on libev need `event-backend-libev` ≥ 0.2.3 (per-loop
-  callback tables, event-backend-libev#27).
+  Needs `event-protocol` ≥ 0.7.3 and `event-backend-libuv` ≥ 0.2.6.
+  Several I/O threads on libev need `event-backend-libev` ≥ 0.2.6 (per-loop
+  callback tables and a stop before run is kept, event-backend-libev#27, #37).
 
 ```lisp
 ;; global: threads do not inherit dynamic bindings

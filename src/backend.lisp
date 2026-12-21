@@ -135,19 +135,6 @@
   (let ((defaults (and client (http-client-defaults client))))
     (getf defaults :strict-tls-eof *strict-tls-eof*)))
 
-(defun %client-response-limits (client)
-  "CLIENT's response size limits (#154), a plist: each key from its :DEFAULTS
-   (NIL there: no limit), else the special variable."
-  (let ((defaults (and client (http-client-defaults client))))
-    (list :max-response-header-octets
-          (getf defaults :max-response-header-octets *max-response-header-octets*)
-          :max-interim-responses
-          (getf defaults :max-interim-responses *max-interim-responses*)
-          :max-response-body-octets
-          (getf defaults :max-response-body-octets *max-response-body-octets*)
-          :max-content-codings
-          (getf defaults :max-content-codings *max-content-codings*))))
-
 (defun make-async-backend ()
   "→ a new ASYNC-BACKEND. The content codings (chipz gzip / deflate, brotli,
 zstd) and TLS load with this system, so this never calls ASDF: safe inside a
@@ -505,7 +492,10 @@ reader never waits on a request that no longer runs.")
                         (client-tls-option client :tls-peer-check)
                         client
                         carried)))
-          (setf (%ss-limits st) (%client-response-limits client))
+          (setf (%ss-limits st)
+                (loop for key in '(:max-response-header-octets :max-interim-responses
+                                   :max-response-body-octets :max-content-codings)
+                      append (list key (client-response-limit client key))))
           ;; The request's state lives in ST, not in closed-over variables:
           ;; CCL 1.14's arm64 compiler cannot compile a closure over 30 or
           ;; more values (http-backend-async#101). The names stay as before.
@@ -1766,8 +1756,10 @@ reader never waits on a request that no longer runs.")
                             (let ((max (getf (%ss-limits st) :max-response-header-octets)))
                               (when (and max (> (length connect-in) max)
                                          (null (%header-block-end connect-in)))
-                                (%response-too-large :max-response-header-octets max
-                                                     "proxy CONNECT reply header block over the limit")))
+                                (error 'http-response-too-large
+                                       :limit-name :max-response-header-octets :limit max
+                                       :detail "proxy CONNECT reply header block over the limit"
+                                       :message "proxy CONNECT reply header block over the limit")))
                             (let ((hend (%header-block-end connect-in)))
                               (when hend
                                 (unless (connect-response-ok-p connect-in)

@@ -24,9 +24,7 @@
 (deftest live-http-200-ok-get
   "requests: GET httpbin/get over HTTPS."
   (with-live (eb el)
-    (let ((res (%await-promise
-                (get-async (%live-url "/get") :timeout 20.0)
-                eb el :timeout 25.0)))
+    (let ((res (await (get-async (%live-url "/get") :timeout 20.0) :timeout 25.0)))
       (ok (= 200 (response-status res)))
       (ok (plusp (length (response-body res))))
       (ok (search "\"url\"" (%body-text res))))))
@@ -34,11 +32,9 @@
 (deftest live-decompress-gzip
   "requests: TestRequests.test_decompress_gzip"
   (with-live (eb el)
-    (let* ((res (%await-promise
-                 (get-async (%live-url "/gzip")
-                            :accept-encoding '(:gzip)
-                            :timeout 20.0)
-                 eb el :timeout 25.0))
+    (let* ((res (await (get-async (%live-url "/gzip")
+                                  :accept-encoding '(:gzip)
+                                  :timeout 20.0) :timeout 25.0))
            (text (%body-text res)))
       (ok (= 200 (response-status res)))
       ;; requests: r.content.decode("ascii")
@@ -51,11 +47,9 @@
 (deftest live-decompress-deflate
   "httpbin /deflate — same shape as requests/urllib3 deflate decode."
   (with-live (eb el)
-    (let* ((res (%await-promise
-                 (get-async (%live-url "/deflate")
-                            :accept-encoding '(:deflate)
-                            :timeout 20.0)
-                 eb el :timeout 25.0))
+    (let* ((res (await (get-async (%live-url "/deflate")
+                                  :accept-encoding '(:deflate)
+                                  :timeout 20.0) :timeout 25.0))
            (text (%body-text res)))
       (ok (= 200 (response-status res)))
       (ok (search "\"deflated\"" text))
@@ -64,11 +58,9 @@
 (deftest live-accept-encoding-identity
   "requests: Accept-Encoding identity — no transport compression."
   (with-live (eb el)
-    (let ((res (%await-promise
-                (get-async (%live-url "/get")
-                           :accept-encoding "identity"
-                           :timeout 20.0)
-                eb el :timeout 25.0)))
+    (let ((res (await (get-async (%live-url "/get")
+                                 :accept-encoding "identity"
+                                 :timeout 20.0) :timeout 25.0)))
       (ok (= 200 (response-status res)))
       (ok (null (response-header res :content-encoding)))
       (ok (plusp (length (response-body res)))))))
@@ -77,11 +69,9 @@
   "requests default_headers include gzip — /gzip must still decode."
   (with-live (eb el)
     ;; brotli loads with this system; MAKE-ASYNC-BACKEND loads zstd when installed.
-    (let* ((res (%await-promise
-                 (get-async (%live-url "/gzip")
-                            :accept-encoding :default
-                            :timeout 20.0)
-                 eb el :timeout 25.0))
+    (let* ((res (await (get-async (%live-url "/gzip")
+                                  :accept-encoding :default
+                                  :timeout 20.0) :timeout 25.0))
            (text (%body-text res)))
       (ok (= 200 (response-status res)))
       (ok (search "gzipped" text :test #'char-equal))
@@ -96,9 +86,7 @@
       (skip "br coding not registered"))
     (let* ((url (or (process-protocol:environment-variable "HTTP_ASYNC_LIVE_BR_URL")
                     "https://www.cloudflare.com/"))
-           (res (%await-promise
-                 (get-async url :accept-encoding '(:br) :timeout 20.0)
-                 eb el :timeout 25.0)))
+           (res (await (get-async url :accept-encoding '(:br) :timeout 20.0) :timeout 25.0)))
       (unless (<= 200 (response-status res) 299)
         (skip (format nil "br origin returned ~A" (response-status res))))
       (ok (null (response-header res :content-encoding)))

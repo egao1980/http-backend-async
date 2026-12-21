@@ -59,7 +59,7 @@
                     (strict (make-http-client hb :pool pool :retry nil)))
                 (flet ((run (client)
                          (handler-case
-                             (%await-promise (get-async url :client client) eb el :timeout 10)
+                             (await (get-async url :client client) :timeout 10)
                            (error (e) e))))
                   (list (run lax) (run strict) (run lax)))))))
        (destructuring-bind (lax strict lax-again) results

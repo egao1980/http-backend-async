@@ -16,11 +16,9 @@
     (let* ((port (%refused-port))
            (start (get-internal-real-time))
            (outcome (handler-case
-                        (%await-promise
-                         (get-async (format nil "http://127.0.0.1:~D/" port)
-                                    :timeout 20)
-                         eb el :timeout 15)
-                      (http-timeout-error (e) e)
+                        (await (get-async (format nil "http://127.0.0.1:~D/" port)
+                                          :timeout 20) :timeout 15)
+                      (error (e) e)
                       (http-connection-error (e) e)))
            (secs (%elapsed-since start)))
       (ok (typep outcome 'http-connection-error)
@@ -30,16 +28,19 @@
 (deftest bound-event-backend-without-loop
   "#80: a bound *EVENT-BACKEND* and no *EVENT-LOOP* or maker: a blocking
    request makes its own loop of that backend."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore el hb))
-      (let ((res (let ((*event-backend-maker* nil)
-                       (event-protocol:*event-backend* eb)
-                       (event-protocol:*event-loop* nil))
-                   (handler-case (http:get (fixture-url "/ok") :timeout 10)
-                     (http-error (e) e)))))
-        (ok (typep res 'http-response) (princ-to-string res))
-        (ok (and (typep res 'http-response) (= 200 (response-status res))))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore el hb))
+        (let ((res (let ((*event-backend-maker* nil)
+                         (event-protocol:*event-backend* eb)
+                         (event-protocol:*event-loop* nil))
+                     (handler-case (http:get (fixture-url "/ok") :timeout 10)
+                       (http-error (e) e)))))
+          (ok (typep res 'http-response) (princ-to-string res))
+          (ok (and (typep res 'http-response) (= 200 (response-status res)))))))))
 
 (define-condition %report-fails (error) ()
   (:report (lambda (c stream)
@@ -58,8 +59,7 @@
   "#86: the message of a failed lookup names the host, on every OS."
   (with-async-test (eb el hb)
     (let ((outcome (handler-case
-                       (%await-promise (get-async "http://origin.invalid/a" :timeout 10)
-                                       eb el :timeout 15)
+                       (await (get-async "http://origin.invalid/a" :timeout 10) :timeout 15)
                      (http-error (e) e))))
       (ok (typep outcome 'http-connection-error)
           (format nil "~A: ~A" (type-of outcome) outcome))
@@ -94,16 +94,15 @@
    SBCL's lookup of ::1 returned no IPv4 address)."
   (if (not (%ipv6-loopback-p))
       (skip "no IPv6 listener on ::1 from usocket here")
-      (let ((port (start-http-fixture :host "::1")))
-        (unwind-protect
-             (with-async-test (eb el hb)
-               (let ((res (handler-case
-                              (%await-promise
-                               (get-async (format nil "http://[::1]:~D/ok" port)
-                                          :timeout 10)
-                               eb el :timeout 15)
-                            (http-error (e) e))))
-                 (ok (typep res 'http-response) (princ-to-string res))
-                 (ok (and (typep res 'http-response)
-                          (equal "ok" (%body-text res))))))
-          (stop-http-fixture)))))
+      (let ((*http-fixture-host* "::1")
+            (*http-fixture-handler* nil)
+            (*http-fixture-keep-alive* nil))
+        (with-fixture (port http-fixture)
+          (with-async-test (eb el hb)
+            (let ((res (handler-case
+                           (await (get-async (format nil "http://[::1]:~D/ok" port)
+                                             :timeout 10) :timeout 15)
+                         (error (e) e))))
+              (ok (typep res 'http-response) (princ-to-string res))
+              (ok (and (typep res 'http-response)
+                       (equal "ok" (%body-text res))))))))))

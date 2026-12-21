@@ -35,16 +35,19 @@
   ;; Through a cleartext HTTP proxy (the fixture): the request goes out in
   ;; absolute-form with its Host, and no IPv6 socket is needed.
   (setf *ipv6-host-seen* nil)
-  (with-http-fixture ((lambda (method path headers body)
-                        (declare (ignore method path body))
-                        (setf *ipv6-host-seen*
-                              (cdr (assoc "host" headers :test #'string-equal)))
-                        (values 200 nil (babel:string-to-octets "ok"))))
-    (with-async-test (eb el hb)
-      (let* ((client (make-http-client hb :proxy (format nil "http://127.0.0.1:~A"
-                                                          *fixture-port*)
-                                          :pool nil))
-             (res (%await-promise (get-async url :client client) eb el)))
-        (ok (= 200 (response-status res)))
-        (ok (equal expected *ipv6-host-seen*)
-            (format nil "Host ~S" *ipv6-host-seen*))))))
+  (let ((*http-fixture-handler* (lambda (method path headers body)
+                                  (declare (ignore method path body))
+                                  (setf *ipv6-host-seen*
+                                        (cdr (assoc "host" headers :test #'string-equal)))
+                                  (values 200 nil (babel:string-to-octets "ok"))))
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (let* ((client (make-http-client hb :proxy (format nil "http://127.0.0.1:~A"
+                                                           *fixture-port*)
+                                            :pool nil))
+               (res (await (get-async url :client client) :timeout 5.0)))
+          (ok (= 200 (response-status res)))
+          (ok (equal expected *ipv6-host-seen*)
+              (format nil "Host ~S" *ipv6-host-seen*)))))))

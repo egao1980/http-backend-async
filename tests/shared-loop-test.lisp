@@ -9,7 +9,7 @@
   "8 threads x 25 blocking requests through ONE client of one I/O thread:
    one loop made, the connections reused (accepts well below requests)."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((client (make-http-client hb :io-threads 1 :timeout 10))
              (loops-before *loops-made*)
              (results (%run-threads
@@ -41,7 +41,7 @@
    from 4 threads."
   (with-no-bound-loop (hb)
     hb                                  ; HTTP:REQUEST takes *HTTP-BACKEND*
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((loops-before *loops-made*)
              (results (%run-threads
                        4 (lambda (i)
@@ -59,7 +59,7 @@
 (deftest streaming-from-several-threads
   "4 threads stream at once; the I/O loop feeds every body, no pump thread."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((client (make-http-client hb :io-loop :own :timeout '(:connect 5 :read 5)))
              (results
                (%run-threads
@@ -91,7 +91,7 @@
   "A request that times out and one whose caller is interrupted end alone;
    requests from other threads carry on on the same loop."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((client (make-http-client hb :io-loop :own))
              (timed-out nil)
              (canceled nil)
@@ -144,7 +144,7 @@
   "CLOSE-ASYNC-CLIENT fails the requests still running with
    HTTP-CLIENT-CLOSED-ERROR, ends the I/O thread; later sends fail the same."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((threads-before (length (%io-threads)))
              (client (make-http-client hb :io-threads 1 :timeout 30))
              (started (get-internal-real-time))
@@ -174,7 +174,7 @@
   "60 threads at once: at most *MAX-IN-FLIGHT-PER-HOST* requests reach the
    origin together; every one succeeds."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((client (make-http-client hb :io-loop :own :timeout 30
                                           :max-in-flight-per-host 8))
              (results (%run-threads
@@ -223,7 +223,7 @@
 (deftest blocking-send-on-the-io-thread-is-refused
   "A blocking SEND from a callback on the I/O loop would wait on itself."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((client (make-http-client hb :io-loop :own :timeout 5))
              (group (progn (send hb client (make-http-request
                                             :method :get :url (%mt-url origin "/ok")))
@@ -257,7 +257,7 @@
    fails with IO-LOOP-ERROR at once (no hang), the next one starts a new
    thread and loop."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((client (make-http-client hb :io-loop :own :timeout 30))
              (group (client-io-group client))
              (worker (aref (slot-value group 'http-backend-async::workers) 0))

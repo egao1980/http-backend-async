@@ -46,7 +46,7 @@
   "Sequential requests stay on the first worker: one thread, one loop, one
    connection. The other threads never start."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((threads-before (length (%io-threads)))
              (client (make-http-client hb :io-threads 4 :timeout 10)))
         (unwind-protect
@@ -62,7 +62,7 @@
   "8 threads through a group of 4: every worker runs requests, each keeps
    its own keep-alive connections (accepts well below requests)."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((client (make-http-client hb :io-threads 4 :timeout 10))
              (group (client-io-group client)))
         (unwind-protect
@@ -83,7 +83,7 @@
    on the machine's load (#132): every request answered, and the group of 4
    ran requests on each of its threads."
   (with-no-bound-loop (hb)
-      (with-mt-origin (origin)
+      (with-fixture (origin mt-origin)
         (let ((c1 (make-http-client hb :io-threads 1 :timeout 10))
               (c4 (make-http-client hb :io-threads 4 :timeout 10))
               (one 0) (four 0) (ratios '()))
@@ -116,7 +116,7 @@
    but one sent meanwhile from another thread runs on worker 1 at once. With
    one I/O thread it would wait the 2 s too."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((client (make-http-client hb :io-threads 2 :timeout 10))
              (group (client-io-group client))
              (w0 (svref (%group-workers group) 0))
@@ -147,7 +147,7 @@
   "60 threads at once on 4 workers: the per-host and the total limit bound
    the whole group, not each worker."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((client (make-http-client hb :io-threads 4 :timeout 30
                                           :max-in-flight-per-host 8))
              (group (client-io-group client))
@@ -187,7 +187,7 @@
   "6 hanging requests on a group of 3: CLOSE-ASYNC-CLIENT fails them all with
    HTTP-CLIENT-CLOSED-ERROR at once and ends every I/O thread."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (let* ((threads-before (length (%io-threads)))
              (client (make-http-client hb :io-threads 3 :timeout 30))
              (group (client-io-group client))
@@ -216,7 +216,7 @@
 (deftest shutdown-stops-every-worker
   "SHUTDOWN-IO-GROUPS ends all threads of a shared group of several."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (shutdown-io-groups)
       (let ((threads-before (length (%io-threads))))
         (let ((old *io-threads*))
@@ -236,7 +236,7 @@
   "Prints requests/s for 8 caller threads by group size (the data behind
    DEFAULT-IO-THREADS). Asserts only that every request succeeded."
   (with-no-bound-loop (hb)
-    (with-mt-origin (origin)
+    (with-fixture (origin mt-origin)
       (dolist (n '(1 2 4 8))
         (let ((client (make-http-client hb :io-threads n :timeout 10)))
           (unwind-protect

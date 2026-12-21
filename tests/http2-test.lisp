@@ -177,10 +177,8 @@
       (with-async-test (eb el backend)
         (let ((client (make-http-client backend :http-version :http/2 :verify t)))
           (dotimes (i 2)
-            (let ((res (%await-promise
-                        (http:get-async "https://www.cloudflare.com/"
-                                        :client client :timeout 20.0)
-                        eb el :timeout 25.0)))
+            (let ((res (await (http:get-async "https://www.cloudflare.com/"
+                                              :client client :timeout 20.0) :timeout 25.0)))
               (ok (eq :http/2 (response-http-version res))
                   (format nil "request ~D over h2" (1+ i)))
               (ok (<= 200 (response-status res) 399))))))))
@@ -194,7 +192,7 @@
         (let* ((url "https://www.cloudflare.com/")
                (*h2-max-streams-per-connection* 4)
                (client (make-http-client backend :http-version :http/2 :verify t))
-               (pool (http-protocol::effective-connection-pool client))
+               (pool (http-protocol:effective-connection-pool client))
                ;; pinned to the test's loop (#105)
                (key (h2-pool-key (loop-pool-key
                                   (pool-key "https" "www.cloudflare.com" 443) el)))
@@ -203,15 +201,12 @@
                (cap (if (find-symbol "GET-PEER-MAX-CONCURRENT-STREAMS" :http2/core) 4 1)))
           (pool-clear pool)
           ;; Warm-up: the peer's SETTINGS are known and the mux sits in the pool.
-          (%await-promise (http:get-async url :client client :timeout 20.0)
-                          eb el :timeout 25.0)
+          (await (http:get-async url :client client :timeout 20.0) :timeout 25.0)
           (ok (= 1 (- *h2-mux-count* before)) "warm-up dialed once")
-          (let ((responses (%await-promise
-                            (blackbird:all
-                             (loop repeat 6
-                                   collect (http:get-async url :client client
-                                                               :timeout 20.0)))
-                            eb el :timeout 40.0))
+          (let ((responses (await (blackbird:all
+                                   (loop repeat 6
+                                         collect (http:get-async url :client client
+                                                                     :timeout 20.0))) :timeout 40.0))
                 (muxes (loop for m = (pool-acquire pool key)
                              while m collect m)))
             (ok (= 6 (length responses)))

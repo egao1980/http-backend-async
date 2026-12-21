@@ -4,159 +4,177 @@
 
 (deftest test-http-200-ok-get
   "requests: TestRequests.test_HTTP_200_OK_GET_ALTERNATIVE (local fixture)."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((res (%await-promise (get-async (fixture-url "/ok")) eb el)))
-        (ok (= 200 (response-status res)))
-        (ok (equalp (babel:string-to-octets "ok") (response-body res)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((res (await (get-async (fixture-url "/ok")) :timeout 5.0)))
+          (ok (= 200 (response-status res)))
+          (ok (equalp (babel:string-to-octets "ok") (response-body res))))))))
 
 (deftest test-decompress-gzip
   "requests: TestRequests.test_decompress_gzip — body decodes after CE gzip."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let* ((res (%await-promise
-                   (get-async (fixture-url "/gzip") :accept-encoding '(:gzip))
-                   eb el))
-             (text (%body-text res)))
-        (ok (= 200 (response-status res)))
-        ;; Our policy: strip CE after decode (stricter than stock requests headers).
-        (ok (null (response-header res :content-encoding)))
-        (ok (search "gzipped" text :test #'char-equal))
-        ;; requests asserts r.content.decode("ascii") succeeds
-        (ok (every (lambda (c) (< (char-code c) 128)) text))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let* ((res (await (get-async (fixture-url "/gzip") :accept-encoding '(:gzip)) :timeout 5.0))
+               (text (%body-text res)))
+          (ok (= 200 (response-status res)))
+          ;; Our policy: strip CE after decode (stricter than stock requests headers).
+          (ok (null (response-header res :content-encoding)))
+          (ok (search "gzipped" text :test #'char-equal))
+          ;; requests asserts r.content.decode("ascii") succeeds
+          (ok (every (lambda (c) (< (char-code c) 128)) text)))))))
 
 (deftest test-decompress-deflate
   "urllib3 test_decode_deflate / httpbin /deflate."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let* ((res (%await-promise
-                   (get-async (fixture-url "/deflate") :accept-encoding '(:deflate))
-                   eb el))
-             (text (%body-text res)))
-        (ok (= 200 (response-status res)))
-        (ok (null (response-header res :content-encoding)))
-        (ok (search "deflated" text :test #'char-equal))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let* ((res (await (get-async (fixture-url "/deflate") :accept-encoding '(:deflate)) :timeout 5.0))
+               (text (%body-text res)))
+          (ok (= 200 (response-status res)))
+          (ok (null (response-header res :content-encoding)))
+          (ok (search "deflated" text :test #'char-equal)))))))
 
 (deftest test-content-encoding-case-insensitive
   "urllib3 test_decode_deflate_case_insensitve — CE token case."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let* ((res (%await-promise
-                   (get-async (fixture-url "/gzip-case") :accept-encoding '(:gzip))
-                   eb el))
-             (text (%body-text res)))
-        (ok (= 200 (response-status res)))
-        (ok (search "gzipped" text :test #'char-equal))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let* ((res (await (get-async (fixture-url "/gzip-case") :accept-encoding '(:gzip)) :timeout 5.0))
+               (text (%body-text res)))
+          (ok (= 200 (response-status res)))
+          (ok (search "gzipped" text :test #'char-equal)))))))
 
 (deftest test-post-echo
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let* ((payload (babel:string-to-octets "ping"))
-             (res (%await-promise
-                   (post-async (fixture-url "/echo") :content payload) eb el)))
-        (ok (= 200 (response-status res)))
-        (ok (equalp payload (response-body res)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let* ((payload (babel:string-to-octets "ping"))
+               (res (await (post-async (fixture-url "/echo") :content payload) :timeout 5.0)))
+          (ok (= 200 (response-status res)))
+          (ok (equalp payload (response-body res))))))))
 
 (deftest test-post-form-data-urlencoded
   "http-protocol 0.2 :form-data → urlencoded body on the wire."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((res (%await-promise
-                  (post-async (fixture-url "/echo")
-                              :form-data '(("q" . "hi there") ("n" . "1")))
-                  eb el)))
-        (ok (= 200 (response-status res)))
-        (ok (equalp (babel:string-to-octets "q=hi+there&n=1")
-                    (response-body res)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((res (await (post-async (fixture-url "/echo")
+                                      :form-data '(("q" . "hi there") ("n" . "1"))) :timeout 5.0)))
+          (ok (= 200 (response-status res)))
+          (ok (equalp (babel:string-to-octets "q=hi+there&n=1")
+                      (response-body res))))))))
 
 (deftest test-post-typed-data-text
   "http-protocol 0.2 :data + :data-type :text."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((res (%await-promise
-                  (post-async (fixture-url "/echo")
-                              :data "hello" :data-type :text)
-                  eb el)))
-        (ok (= 200 (response-status res)))
-        (ok (equalp (babel:string-to-octets "hello") (response-body res)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((res (await (post-async (fixture-url "/echo")
+                                      :data "hello" :data-type :text) :timeout 5.0)))
+          (ok (= 200 (response-status res)))
+          (ok (equalp (babel:string-to-octets "hello") (response-body res))))))))
 
 (deftest test-response-data-with-deserializer
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((res (%await-promise (get-async (fixture-url "/json")) eb el)))
-        (ok (= 200 (response-status res)))
-        (with-data-deserializer (:json (lambda (octets)
-                                         (babel:octets-to-string octets
-                                                                 :encoding :utf-8)))
-          (ok (search "ok"
-                      (response-data res :json)
-                      :test #'char-equal)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((res (await (get-async (fixture-url "/json")) :timeout 5.0)))
+          (ok (= 200 (response-status res)))
+          (with-data-deserializer (:json (lambda (octets)
+                                           (babel:octets-to-string octets
+                                                                   :encoding :utf-8)))
+            (ok (search "ok"
+                        (response-data res :json)
+                        :test #'char-equal))))))))
 
 (deftest test-cancel-in-flight
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (let* ((url (fixture-url "/ok"))
-             (client (make-http-client hb))
-             (req (make-http-request :method :get :url url))
-             (canceled nil)
-             (handle
-              (send-async
-               hb client req
-               :callback (lambda (r) (declare (ignore r)))
-               :error-callback
-               (lambda (c)
-                 (when (typep c 'http-canceled)
-                   (setf canceled t))
-                 (stop eb el)))))
-        (cancel-request hb handle)
-        (defer eb el (lambda () (stop eb el)))
-        (event-protocol:run eb el :stop-when-idle t)
-        (ok (async-request-canceled-p handle))
-        (ok (null canceled))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (let* ((url (fixture-url "/ok"))
+               (client (make-http-client hb))
+               (req (make-http-request :method :get :url url))
+               (canceled nil)
+               (handle
+                 (send-async
+                  hb client req
+                  :callback (lambda (r) (declare (ignore r)))
+                  :error-callback
+                  (lambda (c)
+                    (when (typep c 'http-canceled)
+                      (setf canceled t))
+                    (stop eb el)))))
+          (cancel-request hb handle)
+          (defer eb el (lambda () (stop eb el)))
+          (event-protocol:run eb el :stop-when-idle t)
+          (ok (async-request-canceled-p handle))
+          (ok (null canceled)))))))
 
 (deftest test-session-cookie-jar
   "requests Session: Set-Cookie persisted and sent on next request."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (http:with-client (client)
-        (let ((res1 (%await-promise
-                     (get-async (fixture-url "/cookies/set") :client client)
-                     eb el)))
-          (ok (= 200 (response-status res1)))
-          (ok (= 1 (length (response-cookies res1))))
-          (ok (plusp (length (cl-cookie:cookie-jar-cookies
-                              (http-client-cookie-jar client))))))
-        ;; Fresh event loop for second hop (fixture still up).
-        (let* ((eb2 (%make-event-backend))
-               (el2 (make-event-loop eb2)))
-          (with-event-backend (eb2)
-            (with-event-loop-var (el2)
-              (let* ((res2 (%await-promise
-                            (get-async (fixture-url "/cookies") :client client)
-                            eb2 el2))
-                     (text (%body-text res2)))
-                (ok (= 200 (response-status res2)))
-                (ok (search "session=abc" text))))))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (http:with-client (client)
+          (let ((res1 (await (get-async (fixture-url "/cookies/set") :client client) :timeout 5.0)))
+            (ok (= 200 (response-status res1)))
+            (ok (= 1 (length (response-cookies res1))))
+            (ok (plusp (length (cl-cookie:cookie-jar-cookies
+                                (http-client-cookie-jar client))))))
+          ;; Fresh event loop for second hop (fixture still up).
+          (let* ((eb2 (%make-event-backend))
+                 (el2 (make-event-loop eb2)))
+            (with-event-backend (eb2)
+              (with-event-loop-var (el2)
+                (let* ((res2 (await (get-async (fixture-url "/cookies") :client client) :timeout 5.0))
+                       (text (%body-text res2)))
+                  (ok (= 200 (response-status res2)))
+                  (ok (search "session=abc" text)))))))))))
 
 (deftest test-redirect-follow
   "requests: follow 302 → final 200; history has the redirect hop."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((res (%await-promise (get-async (fixture-url "/redirect/1")) eb el)))
-        (ok (= 200 (response-status res)))
-        (ok (equalp (babel:string-to-octets "ok") (response-body res)))
-        (ok (= 1 (length (response-history res))))
-        (ok (= 302 (response-status (first (response-history res)))))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((res (await (get-async (fixture-url "/redirect/1")) :timeout 5.0)))
+          (ok (= 200 (response-status res)))
+          (ok (equalp (babel:string-to-octets "ok") (response-body res)))
+          (ok (= 1 (length (response-history res))))
+          (ok (= 302 (response-status (first (response-history res))))))))))
 
 (defun %one-shot-server (body)
   "Listener on 127.0.0.1 that answers one request with 200 BODY. → (values port thread)."
@@ -190,81 +208,96 @@
 (deftest test-redirect-to-another-origin
   "A redirect to another host:port dials that origin, not the first one."
   (multiple-value-bind (other-port thread) (%one-shot-server "other")
-    (with-http-fixture ()
-      (with-async-test (eb el hb)
-        (declare (ignore hb))
-        (let ((res (%await-promise (get-async (fixture-url (format nil "/absolute/~D/x" other-port))) eb el)))
-          (ok (= 200 (response-status res)))
-          (ok (equalp (babel:string-to-octets "other") (response-body res)))
-          (ok (= 1 (length (response-history res)))))))
+    (let ((*http-fixture-handler* nil)
+          (*http-fixture-keep-alive* nil))
+      (with-fixture (fixture http-fixture)
+        (declare (ignore fixture))
+        (with-async-test (eb el hb)
+          (declare (ignore hb))
+          (let ((res (await (get-async (fixture-url (format nil "/absolute/~D/x" other-port))) :timeout 5.0)))
+            (ok (= 200 (response-status res)))
+            (ok (equalp (babel:string-to-octets "other") (response-body res)))
+            (ok (= 1 (length (response-history res))))))))
     (stack-concurrency:join-thread thread)))
 
 (deftest test-redirect-chain
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((res (%await-promise (get-async (fixture-url "/redirect/2")) eb el)))
-        (ok (= 200 (response-status res)))
-        (ok (= 2 (length (response-history res))))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((res (await (get-async (fixture-url "/redirect/2")) :timeout 5.0)))
+          (ok (= 200 (response-status res)))
+          (ok (= 2 (length (response-history res)))))))))
 
 (deftest test-redirect-max-zero
   "max-redirects 0 → return 302, empty history."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((res (%await-promise
-                  (get-async (fixture-url "/redirect/1") :max-redirects 0)
-                  eb el)))
-        (ok (= 302 (response-status res)))
-        (ok (null (response-history res)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((res (await (get-async (fixture-url "/redirect/1") :max-redirects 0) :timeout 5.0)))
+          (ok (= 302 (response-status res)))
+          (ok (null (response-history res))))))))
 
 (deftest test-redirect-exceeded
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (ok (signals
-           (%await-promise
-            (get-async (fixture-url "/redirect/2") :max-redirects 1)
-            eb el)
-           'http-redirect-error)))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (ok (signals
+             (await (get-async (fixture-url "/redirect/2") :max-redirects 1) :timeout 5.0)
+             'http-redirect-error))))))
 
 (deftest test-redirect-set-cookie
   "Set-Cookie on redirect hop is sent to the final URL."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (http:with-client (client)
-        (let* ((res (%await-promise
-                     (get-async (fixture-url "/redirect/set-cookie")
-                                :client client)
-                     eb el))
-               (text (%body-text res)))
-          (ok (= 200 (response-status res)))
-          (ok (search "redir=1" text)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (http:with-client (client)
+          (let* ((res (await (get-async (fixture-url "/redirect/set-cookie")
+                                        :client client) :timeout 5.0))
+                 (text (%body-text res)))
+            (ok (= 200 (response-status res)))
+            (ok (search "redir=1" text))))))))
 
 (deftest test-redirect-absolute
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let* ((url (fixture-url (format nil "/absolute/~A/ok" *fixture-port*)))
-             (res (%await-promise (get-async url) eb el)))
-        (ok (= 200 (response-status res)))
-        (ok (equalp (babel:string-to-octets "ok") (response-body res)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let* ((url (fixture-url (format nil "/absolute/~A/ok" *fixture-port*)))
+               (res (await (get-async url) :timeout 5.0)))
+          (ok (= 200 (response-status res)))
+          (ok (equalp (babel:string-to-octets "ok") (response-body res))))))))
 
 (deftest test-want-stream-body
   "cl-stack#71: async :want-stream delivers a readable Gray stream (not a vector)."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (multiple-value-bind (res octets)
-          (%await-stream-promise
-           (http:stream-async :get (fixture-url "/bytes/64"))
-           eb el)
-        (ok (= 200 (response-status res)))
-        (ok (streamp (response-body res)))
-        (ok (= 64 (length octets)))
-        (ok (equalp (loop for i below 64 collect (mod i 256))
-                    (coerce octets 'list)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (multiple-value-bind (res octets)
+            (%await-stream-promise
+             (http:stream-async :get (fixture-url "/bytes/64"))
+             eb el)
+          (ok (= 200 (response-status res)))
+          (ok (streamp (response-body res)))
+          (ok (= 64 (length octets)))
+          (ok (equalp (loop for i below 64 collect (mod i 256))
+                      (coerce octets 'list))))))))
 
 (deftest test-async-body-queue-bounded
   "cl-stack#71: cooperative producer keeps peak buffered octets O(limit), not O(body)."
@@ -303,44 +336,53 @@
 
 (deftest test-want-stream-gzip
   "cl-stack#71: streamed response + CE decode via Gray wrap."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (multiple-value-bind (res octets)
-          (%await-stream-promise
-           (http:stream-async :get (fixture-url "/gzip")
-                              :accept-encoding '(:gzip))
-           eb el)
-        (ok (= 200 (response-status res)))
-        (ok (streamp (response-body res)))
-        (ok (null (response-header res :content-encoding)))
-        (let ((text (babel:octets-to-string octets :encoding :utf-8 :errorp nil)))
-          (ok (search "gzipped" text :test #'char-equal)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (multiple-value-bind (res octets)
+            (%await-stream-promise
+             (http:stream-async :get (fixture-url "/gzip")
+                                :accept-encoding '(:gzip))
+             eb el)
+          (ok (= 200 (response-status res)))
+          (ok (streamp (response-body res)))
+          (ok (null (response-header res :content-encoding)))
+          (let ((text (babel:octets-to-string octets :encoding :utf-8 :errorp nil)))
+            (ok (search "gzipped" text :test #'char-equal))))))))
 
 (deftest test-want-stream-redirect
   "want-stream follows redirect; final body is a stream."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (multiple-value-bind (res octets)
-          (%await-stream-promise
-           (http:stream-async :get (fixture-url "/redirect/1"))
-           eb el)
-        (ok (= 200 (response-status res)))
-        (ok (streamp (response-body res)))
-        (ok (equalp (babel:string-to-octets "ok") octets))
-        (ok (= 1 (length (response-history res))))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (multiple-value-bind (res octets)
+            (%await-stream-promise
+             (http:stream-async :get (fixture-url "/redirect/1"))
+             eb el)
+          (ok (= 200 (response-status res)))
+          (ok (streamp (response-body res)))
+          (ok (equalp (babel:string-to-octets "ok") octets))
+          (ok (= 1 (length (response-history res)))))))))
 
 (deftest test-sync-send-awaits-async
   "Blocking SEND on async-backend runs the event loop to completion."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (declare (ignore eb el))
-      (let* ((client (make-http-client hb :timeout (make-http-timeout :total 5)))
-             (res (send hb client (make-http-request :method :get
-                                                     :url (fixture-url "/ok")))))
-        (ok (= 200 (response-status res)))
-        (ok (equalp (babel:string-to-octets "ok") (response-body res)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore eb el))
+        (let* ((client (make-http-client hb :timeout (make-http-timeout :total 5)))
+               (res (send hb client (make-http-request :method :get
+                                                       :url (fixture-url "/ok")))))
+          (ok (= 200 (response-status res)))
+          (ok (equalp (babel:string-to-octets "ok") (response-body res))))))))
 
 ;;; --- responses without a body (RFC 9110 §6.4.1, §9.3.2) ---
 
@@ -361,19 +403,22 @@
      ;; a kept-alive connection: waiting for 1234 body octets hung until the
      ;; timeout (every cl-repo blob push on 0.27.5-0.27.6)
      (t))
-  (with-http-fixture (#'%head-handler :keep-alive keep-alive)
-    (with-async-test (eb el hb)
-      (declare (ignore hb))
-      (let ((res (%await-promise (head-async (fixture-url "/blob")) eb el :timeout 3.0)))
-        (ok (= 200 (response-status res)))
-        (ok (zerop (length (response-body res))) "no body, nothing decoded")
-        (ok (equal "sha256:00" (response-header res :docker-content-digest))))
-      (let ((res (%await-promise (get-async (fixture-url "/no-content")) eb el :timeout 3.0)))
-        (ok (= 204 (response-status res))))
-      (when keep-alive
-        (let ((res (%await-promise (get-async (fixture-url "/ok")) eb el :timeout 3.0)))
-          (ok (equalp (babel:string-to-octets "ok") (response-body res))
-              "the connection is reusable after a HEAD"))))))
+  (let ((*http-fixture-handler* #'%head-handler)
+        (*http-fixture-keep-alive* keep-alive))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore hb))
+        (let ((res (await (head-async (fixture-url "/blob")) :timeout 3.0)))
+          (ok (= 200 (response-status res)))
+          (ok (zerop (length (response-body res))) "no body, nothing decoded")
+          (ok (equal "sha256:00" (response-header res :docker-content-digest))))
+        (let ((res (await (get-async (fixture-url "/no-content")) :timeout 3.0)))
+          (ok (= 204 (response-status res))))
+        (when keep-alive
+          (let ((res (await (get-async (fixture-url "/ok")) :timeout 3.0)))
+            (ok (equalp (babel:string-to-octets "ok") (response-body res))
+                "the connection is reusable after a HEAD")))))))
 
 ;;; --- blocking SEND releases the event loop it made ---
 
@@ -391,26 +436,29 @@
   ;; unclosed libuv loop keeps a kqueue/epoll descriptor: cl-repo held ~1900
   ;; descriptors after 39 pulls and SBCL serve-event (FD_SETSIZE) refused the
   ;; next pipe.
-  (with-http-fixture (nil :keep-alive keep-alive)
-    (with-async-test (eb el hb)
-      (declare (ignore eb el))
-      (let ((event-protocol:*event-backend* nil)
-            (event-protocol:*event-loop* nil)
-            (client (make-http-client hb :timeout (make-http-timeout :total 5))))
-        (flet ((get-ok ()
-                 (send hb client (make-http-request :method :get
-                                                    :url (fixture-url "/ok")))))
-          (get-ok)
-          (let ((before (%open-fd-count)))
-            (dotimes (i 100)
-              (let ((res (get-ok)))
-                (unless (= 200 (response-status res))
-                  (fail "a send failed"))))
-            (let ((after (%open-fd-count)))
-              (if before
-                  (ok (<= after (+ before 8))
-                      (format nil "descriptors ~D -> ~D over 100 sends" before after))
-                  (skip "no fd directory on this platform")))))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* keep-alive))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (declare (ignore eb el))
+        (let ((event-protocol:*event-backend* nil)
+              (event-protocol:*event-loop* nil)
+              (client (make-http-client hb :timeout (make-http-timeout :total 5))))
+          (flet ((get-ok ()
+                   (send hb client (make-http-request :method :get
+                                                      :url (fixture-url "/ok")))))
+            (get-ok)
+            (let ((before (%open-fd-count)))
+              (dotimes (i 100)
+                (let ((res (get-ok)))
+                  (unless (= 200 (response-status res))
+                    (fail "a send failed"))))
+              (let ((after (%open-fd-count)))
+                (if before
+                    (ok (<= after (+ before 8))
+                        (format nil "descriptors ~D -> ~D over 100 sends" before after))
+                    (skip "no fd directory on this platform"))))))))))
 
 (deftest test-make-async-backend-never-touches-asdf
   "#52, #120: br and zstd load with the system, so MAKE-ASYNC-BACKEND never

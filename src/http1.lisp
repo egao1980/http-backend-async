@@ -244,34 +244,10 @@
 (defun %check-content-codings (codings limits)
   (let ((max (getf limits :max-content-codings)))
     (when (and max (> (length codings) max))
-      (%response-too-large :max-content-codings max
-                           (format nil "~D codings stacked on the body" (length codings))))))
-
-(defun %decode-content-codings-capped (codings body max)
-  "BODY decoded through CODINGS (wire order), at most MAX octets: past that
-   HTTP-RESPONSE-TOO-LARGE, before more is kept. The decoders are read as
-   streams, so a small body that inflates to gigabytes stops at MAX."
-  (let* ((source (reduce (lambda (acc coding) (make-decoding-stream coding acc))
-                         (reverse codings)
-                         :initial-value (make-octet-input-stream body)))
-         (out (make-array (min (* 4 (max 1 (length body))) max (* 16 1024 1024))
-                          :element-type '(unsigned-byte 8)
-                          :adjustable t :fill-pointer 0))
-         (buf (make-array 65536 :element-type '(unsigned-byte 8))))
-    (unwind-protect
-         (loop for n = (read-sequence buf source)
-               while (plusp n)
-               do (when (> (+ (length out) n) max)
-                    (%response-too-large :max-response-body-octets max
-                                         "decoded body over the limit"))
-                  (let ((old (length out)))
-                    (when (> (+ old n) (array-dimension out 0))
-                      (setf out (adjust-array out (min max (max (+ old n) (* 2 old)))
-                                              :fill-pointer old)))
-                    (setf (fill-pointer out) (+ old n))
-                    (replace out buf :start1 old :end2 n)))
-      (ignore-errors (close source)))
-    (coerce out '(simple-array (unsigned-byte 8) (*)))))
+      (error 'http-response-too-large
+             :limit-name :max-content-codings :limit max
+             :detail (format nil "~D codings stacked on the body" (length codings))
+             :message (format nil "~D codings stacked on the body" (length codings))))))
 
 (defun apply-response-content-encoding (body headers &key (decompress t) limits)
   "Decode BODY per Content-Encoding.
@@ -292,10 +268,10 @@
            (zerop (length body)))
        (values body headers))
       (t
-       (let* ((max (getf limits :max-response-body-octets))
-              (decoded (if max
-                           (%decode-content-codings-capped codings body max)
-                           (decode-content-codings codings body)))
+       (let* ((decoded (decode-content-codings
+                        codings body
+                        :max-octets (getf limits :max-response-body-octets)
+                        :max-codings (getf limits :max-content-codings)))
               (ht (let ((n (make-hash-table :test #'equal)))
                     (maphash (lambda (k v) (setf (gethash k n) v)) headers)
                     (remhash "content-encoding" n)
@@ -418,8 +394,10 @@
          (body-fn
            (lambda (data start end)
              (when (and max-body (> (+ (length body) (- end start)) max-body))
-               (%response-too-large :max-response-body-octets max-body
-                                    "body over the limit"))
+               (error 'http-response-too-large
+                      :limit-name :max-response-body-octets :limit max-body
+                      :detail "body over the limit"
+                      :message "body over the limit"))
              (loop for i from start below end
                    do (vector-push-extend (aref data i) body))))
          (parser nil))
@@ -459,8 +437,10 @@
              (lambda () (unless close-delimited (setf finished t))))))
     (labels ((check-head ()
                (when (and max-header (not headers-done) (> head-octets max-header))
-                 (%response-too-large :max-response-header-octets max-header
-                                      "header block over the limit")))
+                 (error 'http-response-too-large
+                        :limit-name :max-response-header-octets :limit max-header
+                        :detail "header block over the limit"
+                        :message "header block over the limit")))
              (feed (octets start end)
                (cond
                  ((not close-delimited)
@@ -493,8 +473,10 @@
                         do (vector-push-extend (aref octets i) prelude))
                   (multiple-value-bind (skip interim) (%interim-prefix prelude)
                     (when (and max-interim (> interim max-interim))
-                      (%response-too-large :max-interim-responses max-interim
-                                           (format nil "~D interim (1xx) responses" interim)))
+                      (error 'http-response-too-large
+                             :limit-name :max-interim-responses :limit max-interim
+                             :detail (format nil "~D interim (1xx) responses" interim)
+                             :message (format nil "~D interim (1xx) responses" interim)))
                     (cond
                       (skip
                        (let ((held (coerce (shiftf prelude nil) '(simple-array (unsigned-byte 8) (*)))))
@@ -502,8 +484,10 @@
                          (feed-guarded held skip (length held))
                          (check-head)))
                       ((and max-header (> (length prelude) max-header))
-                       (%response-too-large :max-response-header-octets max-header
-                                            "header block over the limit"))))))
+                       (error 'http-response-too-large
+                              :limit-name :max-response-header-octets :limit max-header
+                              :detail "header block over the limit"
+                              :message "header block over the limit"))))))
                finished))
       (values http headers body
               (lambda () finished)

@@ -5,8 +5,8 @@
 ;;; of arguments: 2", libuv only warned, and the request never completed: the
 ;;; caller waited for its own timeout (an hour in cl-repo).
 ;;;
-;;; Every test here is bounded: %AWAIT-PROMISE gives up after a few seconds
-;;; with HTTP-TIMEOUT-ERROR, which is the failure these tests rule out.
+;;; Every test here is bounded: AWAIT gives up after a few seconds with
+;;; AWAIT-TIMEOUT, which is the failure these tests rule out.
 
 (defvar *inject-poll-error* nil
   "When true, the next IO callback of a socket registered while it was true
@@ -24,11 +24,11 @@
         (call-next-method backend loop fd direction wrapped))
       (call-next-method)))
 
-(defun %await-condition (promise eb el &key (timeout 5.0))
+(defun %await-condition (promise &key (timeout 5.0))
   "Await PROMISE; return (values condition-or-nil seconds)."
   (let ((start (get-internal-real-time)))
-    (values (handler-case (progn (%await-promise promise eb el :timeout timeout)
-                                 nil)
+    (values (handler-case (progn (await promise :timeout timeout)
+                            nil)
               (error (e) e))
             (/ (- (get-internal-real-time) start)
                internal-time-units-per-second))))
@@ -36,34 +36,38 @@
 (deftest poll-error-fails-request-promptly
   "A poll error on a fresh connection fails the request with
    HTTP-CONNECTION-ERROR carrying the backend status, at once."
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (let ((*inject-poll-error* t))
-        (multiple-value-bind (c seconds)
-            (%await-condition (get-async (fixture-url "/ok")) eb el)
-          (ok (typep c 'http-connection-error)
-              (format nil "got ~S, want HTTP-CONNECTION-ERROR" c))
-          (ok (not (typep c 'http-timeout-error)))
-          (ok (search "-104" (princ-to-string c)))
-          (ok (< seconds 3)))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (let ((*inject-poll-error* t))
+          (multiple-value-bind (c seconds)
+              (%await-condition (get-async (fixture-url "/ok")))
+            (ok (typep c 'http-connection-error)
+                (format nil "got ~S, want HTTP-CONNECTION-ERROR" c))
+            (ok (not (typep c 'http-timeout-error)))
+            (ok (search "-104" (princ-to-string c)))
+            (ok (< seconds 3))))))))
 
 (deftest poll-error-on-stale-pooled-socket-redials
   "A poll error on a pooled socket before any response octet is a stale
    keep-alive connection: the GET goes out again on a new connection."
   (let ((http-protocol:*default-connection-pool* nil))
-    (with-http-fixture (nil :keep-alive t)
-      (with-async-test (eb el hb)
-        (let* ((pool (make-lru-connection-pool :max-size 4))
-               (client (make-http-client hb :pool pool)))
-          (ok (= 200 (response-status
-                      (%await-promise (get-async (fixture-url "/ok") :client client)
-                                      eb el))))
-          (let ((*inject-poll-error* t))
-            (let ((res (%await-promise (get-async (fixture-url "/ok") :client client)
-                                       eb el)))
-              (ok (= 200 (response-status res)))
-              (ok (string= "ok" (%body-text res)))))
-          (pool-clear pool))))))
+    (let ((*http-fixture-handler* nil)
+          (*http-fixture-keep-alive* t))
+      (with-fixture (fixture http-fixture)
+        (declare (ignore fixture))
+        (with-async-test (eb el hb)
+          (let* ((pool (make-lru-connection-pool :max-size 4))
+                 (client (make-http-client hb :pool pool)))
+            (ok (= 200 (response-status
+                        (await (get-async (fixture-url "/ok") :client client) :timeout 5.0))))
+            (let ((*inject-poll-error* t))
+              (let ((res (await (get-async (fixture-url "/ok") :client client) :timeout 5.0)))
+                (ok (= 200 (response-status res)))
+                (ok (string= "ok" (%body-text res)))))
+            (pool-clear pool)))))))
 
 ;;; A real poll error: the peer resets the socket in the middle of the
 ;;; response (SO_LINGER 0, then close, sends RST). On Linux libuv reports the
@@ -125,7 +129,7 @@
            (multiple-value-bind (c seconds)
                (%await-condition
                 (get-async (format nil "http://127.0.0.1:~D/reset" port))
-                eb el :timeout 8.0)
+                :timeout 8.0)
              (ok (typep c 'http-connection-error)
                  (format nil "got ~S, want HTTP-CONNECTION-ERROR" c))
              (ok (not (typep c 'http-timeout-error)))

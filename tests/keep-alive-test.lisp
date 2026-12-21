@@ -89,48 +89,46 @@
   "The server says keep-alive, then hangs up (its idle timeout fired): the
    second GET reads EOF on the pooled socket and is sent again on a new one."
   (let ((http-protocol:*default-connection-pool* nil))
-    (with-http-fixture ((%lmstudio-models-handler 5)
-                        :keep-alive :close-after-response)
-      (with-async-test (eb el hb)
-        (let* ((pool (make-lru-connection-pool :max-size 4))
-               (client (make-http-client hb :pool pool)))
-          (dotimes (i 2)
-            (let ((res (%await-promise
-                        (get-async (fixture-url "/v1/models") :client client)
-                        eb el)))
-              (ok (= 200 (response-status res)))
-              (ok (equalp +lmstudio-models-body+ (response-body res)))))
-          (ok (= 2 *fixture-accept-count*))
-          (ok (= 2 *fixture-request-count*))
-          (pool-clear pool))))))
+    (let ((*http-fixture-handler* (%lmstudio-models-handler 5))
+          (*http-fixture-keep-alive* :close-after-response))
+      (with-fixture (fixture http-fixture)
+        (declare (ignore fixture))
+        (with-async-test (eb el hb)
+          (let* ((pool (make-lru-connection-pool :max-size 4))
+                 (client (make-http-client hb :pool pool)))
+            (dotimes (i 2)
+              (let ((res (await (get-async (fixture-url "/v1/models") :client client) :timeout 5.0)))
+                (ok (= 200 (response-status res)))
+                (ok (equalp +lmstudio-models-body+ (response-body res)))))
+            (ok (= 2 *fixture-accept-count*))
+            (ok (= 2 *fixture-request-count*))
+            (pool-clear pool)))))))
 
 (deftest stale-pooled-socket-is-dropped-before-post
   "Before reuse, an idle cleartext socket is probed: the server's close shows
    as EOF, so the POST goes out once, on a new connection."
   (let ((http-protocol:*default-connection-pool* nil))
-    (with-http-fixture ((%lmstudio-models-handler 5)
-                        :keep-alive :close-after-response)
-      (with-async-test (eb el hb)
-        (let* ((pool (make-lru-connection-pool :max-size 4))
-               (client (make-http-client hb :pool pool)))
-          (ok (= 200 (response-status
-                      (%await-promise
-                       (get-async (fixture-url "/v1/models") :client client)
-                       eb el))))
-          ;; The probe sees a close that already happened. One that races
-          ;; the request (the POST written before the FIN arrives) it cannot
-          ;; see, and a POST is not replayed (#68): wait for the hang-up.
-          (ok (%wait-fixture-closes 1) "the server hung up")
-          (ok (= 200 (response-status
-                      (%await-promise
-                       (post-async (fixture-url "/v1/chat") :client client
-                                                             :content "{}")
-                       eb el))))
-          (ok (= 2 *fixture-accept-count*)
-              (format nil "two connections (accepted ~D)" *fixture-accept-count*))
-          (ok (= 2 *fixture-request-count*)
-              (format nil "two requests (served ~D)" *fixture-request-count*))
-          (pool-clear pool))))))
+    (let ((*http-fixture-handler* (%lmstudio-models-handler 5))
+          (*http-fixture-keep-alive* :close-after-response))
+      (with-fixture (fixture http-fixture)
+        (declare (ignore fixture))
+        (with-async-test (eb el hb)
+          (let* ((pool (make-lru-connection-pool :max-size 4))
+                 (client (make-http-client hb :pool pool)))
+            (ok (= 200 (response-status
+                        (await (get-async (fixture-url "/v1/models") :client client) :timeout 5.0))))
+            ;; The probe sees a close that already happened. One that races
+            ;; the request (the POST written before the FIN arrives) it cannot
+            ;; see, and a POST is not replayed (#68): wait for the hang-up.
+            (ok (%wait-fixture-closes 1) "the server hung up")
+            (ok (= 200 (response-status
+                        (await (post-async (fixture-url "/v1/chat") :client client
+                                                                    :content "{}") :timeout 5.0))))
+            (ok (= 2 *fixture-accept-count*)
+                (format nil "two connections (accepted ~D)" *fixture-accept-count*))
+            (ok (= 2 *fixture-request-count*)
+                (format nil "two requests (served ~D)" *fixture-request-count*))
+            (pool-clear pool)))))))
 
 (defclass %watched-pool (lru-connection-pool)
   ((released :initform nil :accessor %watched-released)
@@ -152,35 +150,34 @@
    goes out on a new connection. The test moves the idle clock instead of
    sleeping against the limit (#99): it checks retirement, not timer edges."
   (let ((http-protocol:*default-connection-pool* nil))
-    (with-http-fixture ((%lmstudio-models-handler 1) :keep-alive t)
-      (with-async-test (eb el hb)
-        (let* ((pool (make-instance '%watched-pool :max-size 4))
-               (client (make-http-client hb :pool pool)))
-          (ok (= 200 (response-status
-                      (%await-promise
-                       (get-async (fixture-url "/v1/models") :client client)
-                       eb el))))
-          (let ((conn (first (%watched-released pool))))
-            (ok (typep conn 'http-backend-async::async-pooled-connection)
-                "the first connection was pooled")
-            (ok (eql 1 (http-backend-async::async-conn-idle-timeout conn))
-                "it carries the server's Keep-Alive timeout")
-            ;; Idle 2 s: past the 1/2 s reuse limit of timeout=1.
-            (decf (http-backend-async::async-conn-idle-since conn)
-                  (* 2 internal-time-units-per-second))
+    (let ((*http-fixture-handler* (%lmstudio-models-handler 1))
+          (*http-fixture-keep-alive* t))
+      (with-fixture (fixture http-fixture)
+        (declare (ignore fixture))
+        (with-async-test (eb el hb)
+          (let* ((pool (make-instance '%watched-pool :max-size 4))
+                 (client (make-http-client hb :pool pool)))
             (ok (= 200 (response-status
-                        (%await-promise
-                         (get-async (fixture-url "/v1/models") :client client)
-                         eb el))))
-            (ok (member conn (%watched-discarded pool))
-                "the expired connection was retired")
-            (ok (not (eq conn (first (%watched-released pool))))
-                "the second request went out on another connection"))
-          (ok (= 2 *fixture-accept-count*)
-              (format nil "two connections (accepted ~D, served ~D requests, closed ~D)"
-                      *fixture-accept-count* *fixture-request-count*
-                      *fixture-close-count*))
-          (pool-clear pool))))))
+                        (await (get-async (fixture-url "/v1/models") :client client) :timeout 5.0))))
+            (let ((conn (first (%watched-released pool))))
+              (ok (typep conn 'http-backend-async::async-pooled-connection)
+                  "the first connection was pooled")
+              (ok (eql 1 (http-backend-async::async-conn-idle-timeout conn))
+                  "it carries the server's Keep-Alive timeout")
+              ;; Idle 2 s: past the 1/2 s reuse limit of timeout=1.
+              (decf (http-backend-async::async-conn-idle-since conn)
+                    (* 2 internal-time-units-per-second))
+              (ok (= 200 (response-status
+                          (await (get-async (fixture-url "/v1/models") :client client) :timeout 5.0))))
+              (ok (member conn (%watched-discarded pool))
+                  "the expired connection was retired")
+              (ok (not (eq conn (first (%watched-released pool))))
+                  "the second request went out on another connection"))
+            (ok (= 2 *fixture-accept-count*)
+                (format nil "two connections (accepted ~D, served ~D requests, closed ~D)"
+                        *fixture-accept-count* *fixture-request-count*
+                        *fixture-close-count*))
+            (pool-clear pool)))))))
 
 ;;; Without the probe (it can miss a close that races the request, and it
 ;;; skips TLS sockets) the request itself reads EOF on the stale socket.
@@ -193,40 +190,38 @@
 (deftest stale-pooled-get-is-replayed
   (%without-probe
     (let ((http-protocol:*default-connection-pool* nil))
-      (with-http-fixture ((%lmstudio-models-handler 5)
-                          :keep-alive :close-after-response)
-        (with-async-test (eb el hb)
-          (let* ((pool (make-lru-connection-pool :max-size 4))
-                 (client (make-http-client hb :pool pool)))
-            (dotimes (i 2)
-              (let ((res (%await-promise
-                          (get-async (fixture-url "/v1/models") :client client)
-                          eb el)))
-                (ok (= 200 (response-status res)))))
-            (ok (= 2 *fixture-accept-count*))
-            (ok (= 2 *fixture-request-count*))
-            (pool-clear pool)))))))
+      (let ((*http-fixture-handler* (%lmstudio-models-handler 5))
+            (*http-fixture-keep-alive* :close-after-response))
+        (with-fixture (fixture http-fixture)
+          (declare (ignore fixture))
+          (with-async-test (eb el hb)
+            (let* ((pool (make-lru-connection-pool :max-size 4))
+                   (client (make-http-client hb :pool pool)))
+              (dotimes (i 2)
+                (let ((res (await (get-async (fixture-url "/v1/models") :client client) :timeout 5.0)))
+                  (ok (= 200 (response-status res)))))
+              (ok (= 2 *fixture-accept-count*))
+              (ok (= 2 *fixture-request-count*))
+              (pool-clear pool))))))))
 
 (deftest stale-pooled-post-is-not-replayed
   "POST is not idempotent: on a stale socket it fails; it is not sent twice."
   (%without-probe
     (let ((http-protocol:*default-connection-pool* nil))
-      (with-http-fixture ((%lmstudio-models-handler 5)
-                          :keep-alive :close-after-response)
-        (with-async-test (eb el hb)
-          (let* ((pool (make-lru-connection-pool :max-size 4))
-                 (client (make-http-client hb :pool pool)))
-            (ok (= 200 (response-status
-                        (%await-promise
-                         (get-async (fixture-url "/v1/models") :client client)
-                         eb el))))
-            (ok (signals (%await-promise
-                          (post-async (fixture-url "/v1/chat") :client client
-                                                                :content "{}")
-                          eb el)
-                         'http-error))
-            (ok (= 1 *fixture-request-count*))
-            (pool-clear pool)))))))
+      (let ((*http-fixture-handler* (%lmstudio-models-handler 5))
+            (*http-fixture-keep-alive* :close-after-response))
+        (with-fixture (fixture http-fixture)
+          (declare (ignore fixture))
+          (with-async-test (eb el hb)
+            (let* ((pool (make-lru-connection-pool :max-size 4))
+                   (client (make-http-client hb :pool pool)))
+              (ok (= 200 (response-status
+                          (await (get-async (fixture-url "/v1/models") :client client) :timeout 5.0))))
+              (ok (signals (await (post-async (fixture-url "/v1/chat") :client client
+                                                                       :content "{}") :timeout 5.0)
+                           'http-error))
+              (ok (= 1 *fixture-request-count*))
+              (pool-clear pool))))))))
 
 ;;; #75 end to end, probe off: a TLS socket is never probed before reuse.
 
@@ -243,49 +238,46 @@
    goes out on a new connection instead of reading EOF on the old one."
   (%without-probe
     (let ((http-protocol:*default-connection-pool* nil))
-      (with-http-fixture (#'%no-keep-alive-header-handler
-                          :keep-alive :close-after-response)
-        (with-async-test (eb el hb)
-          (let* ((pool (make-lru-connection-pool :max-size 4 :idle-limit 0.3))
-                 (client (make-http-client hb :pool pool)))
-            (ok (= 200 (response-status
-                        (%await-promise
-                         (get-async (fixture-url "/v1/models") :client client)
-                         eb el))))
-            (sleep 0.5)
-            (let ((res (handler-case
-                           (%await-promise
-                            (post-async (fixture-url "/v1/messages") :client client
-                                                                      :content "{}")
-                            eb el)
-                         (http-error (e) e))))
-              (ok (typep res 'http-response) (princ-to-string res))
-              (ok (and (typep res 'http-response) (= 200 (response-status res)))))
-            (ok (= 2 *fixture-accept-count*))
-            (ok (= 2 *fixture-request-count*) "the POST was sent once")
-            (pool-clear pool)))))))
+      (let ((*http-fixture-handler* #'%no-keep-alive-header-handler)
+            (*http-fixture-keep-alive* :close-after-response))
+        (with-fixture (fixture http-fixture)
+          (declare (ignore fixture))
+          (with-async-test (eb el hb)
+            (let* ((pool (make-lru-connection-pool :max-size 4 :idle-limit 0.3))
+                   (client (make-http-client hb :pool pool)))
+              (ok (= 200 (response-status
+                          (await (get-async (fixture-url "/v1/models") :client client) :timeout 5.0))))
+              (sleep 0.5)
+              (let ((res (handler-case
+                             (await (post-async (fixture-url "/v1/messages") :client client
+                                                                             :content "{}") :timeout 5.0)
+                           (http-error (e) e))))
+                (ok (typep res 'http-response) (princ-to-string res))
+                (ok (and (typep res 'http-response) (= 200 (response-status res)))))
+              (ok (= 2 *fixture-accept-count*))
+              (ok (= 2 *fixture-request-count*) "the POST was sent once")
+              (pool-clear pool))))))))
 
 (deftest pooled-socket-is-reused-within-the-idle-limit
   "No Keep-Alive timeout and a live socket: a POST inside the idle limit
    reuses the pooled connection."
   (%without-probe
     (let ((http-protocol:*default-connection-pool* nil))
-      (with-http-fixture (#'%no-keep-alive-header-handler :keep-alive t)
-        (with-async-test (eb el hb)
-          (let* ((pool (make-lru-connection-pool :max-size 4 :idle-limit 5))
-                 (client (make-http-client hb :pool pool)))
-            (ok (= 200 (response-status
-                        (%await-promise
-                         (get-async (fixture-url "/v1/models") :client client)
-                         eb el))))
-            (ok (= 200 (response-status
-                        (%await-promise
-                         (post-async (fixture-url "/v1/messages") :client client
-                                                                   :content "{}")
-                         eb el))))
-            (ok (= 1 *fixture-accept-count*))
-            (ok (= 2 *fixture-request-count*))
-            (pool-clear pool)))))))
+      (let ((*http-fixture-handler* #'%no-keep-alive-header-handler)
+            (*http-fixture-keep-alive* t))
+        (with-fixture (fixture http-fixture)
+          (declare (ignore fixture))
+          (with-async-test (eb el hb)
+            (let* ((pool (make-lru-connection-pool :max-size 4 :idle-limit 5))
+                   (client (make-http-client hb :pool pool)))
+              (ok (= 200 (response-status
+                          (await (get-async (fixture-url "/v1/models") :client client) :timeout 5.0))))
+              (ok (= 200 (response-status
+                          (await (post-async (fixture-url "/v1/messages") :client client
+                                                                          :content "{}") :timeout 5.0))))
+              (ok (= 1 *fixture-accept-count*))
+              (ok (= 2 *fixture-request-count*))
+              (pool-clear pool))))))))
 
 ;;; #57: a socket the peer reset is a connection error, not a would-block read
 ;;; (Windows SBCL used to read recv's -1 as 4294967295 and wait).

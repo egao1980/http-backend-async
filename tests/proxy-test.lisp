@@ -53,19 +53,22 @@
   "Cleartext via HTTP proxy: absolute-form + Proxy-Authorization (dexador)."
   (setf *proxy-test-saw-auth* nil
         *fixture-last-request-target* nil)
-  (with-http-fixture (#'%proxy-auth-handler)
-    (with-async-test (eb el hb)
-      (let* ((proxy (format nil "http://user:secret@127.0.0.1:~A" *fixture-port*))
-             (url (fixture-url "/ok"))
-             (client (make-http-client hb :proxy proxy :pool nil))
-             (res (%await-promise (get-async url :client client) eb el)))
-        (ok (= 200 (response-status res)))
-        (ok (equalp (babel:string-to-octets "ok") (response-body res)))
-        (ok *proxy-test-saw-auth*)
-        (ok (and *fixture-last-request-target*
-                 (>= (length *fixture-last-request-target*) 7)
-                 (string-equal "http://" *fixture-last-request-target* :end2 7)))
-        (ok (search "/ok" *fixture-last-request-target*))))))
+  (let ((*http-fixture-handler* #'%proxy-auth-handler)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (let* ((proxy (format nil "http://user:secret@127.0.0.1:~A" *fixture-port*))
+               (url (fixture-url "/ok"))
+               (client (make-http-client hb :proxy proxy :pool nil))
+               (res (await (get-async url :client client) :timeout 5.0)))
+          (ok (= 200 (response-status res)))
+          (ok (equalp (babel:string-to-octets "ok") (response-body res)))
+          (ok *proxy-test-saw-auth*)
+          (ok (and *fixture-last-request-target*
+                   (>= (length *fixture-last-request-target*) 7)
+                   (string-equal "http://" *fixture-last-request-target* :end2 7)))
+          (ok (search "/ok" *fixture-last-request-target*)))))))
 
 (defun %apply-env-bindings (bindings)
   "Apply BINDINGS = ((name value)…). VALUE NIL unsets.
@@ -93,24 +96,26 @@ does not wipe a just-set value when both casings appear."
 (deftest http-proxy-from-env-system-automatic
   "SYSTEM path: live HTTP_PROXY (env > registry) → absolute-form via async."
   (setf *fixture-last-request-target* nil)
-  (with-http-fixture ()
-    (with-async-test (eb el hb)
-      (%call-with-env
-       `(("http_proxy" ,(format nil "http://127.0.0.1:~A" *fixture-port*))
-         ("HTTP_PROXY" nil)
-         ("https_proxy" nil) ("HTTPS_PROXY" nil)
-         ("all_proxy" nil) ("ALL_PROXY" nil)
-         ("no_proxy" nil) ("NO_PROXY" nil))
-       (lambda ()
-         (let* ((cfg (make-http-proxy-config :system nil
-                                             :system-automatic-p t
-                                             :proxy nil))
-                (client (make-http-client hb :proxy cfg :pool nil))
-                (res (%await-promise (get-async (fixture-url "/ok") :client client)
-                                     eb el)))
-           (ok (= 200 (response-status res)))
-           (ok (equalp (babel:string-to-octets "ok") (response-body res)))
-           (ok (and *fixture-last-request-target*
-                    (>= (length *fixture-last-request-target*) 7)
-                    (string-equal "http://" *fixture-last-request-target*
-                                  :end2 7)))))))))
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (fixture http-fixture)
+      (declare (ignore fixture))
+      (with-async-test (eb el hb)
+        (%call-with-env
+         `(("http_proxy" ,(format nil "http://127.0.0.1:~A" *fixture-port*))
+           ("HTTP_PROXY" nil)
+           ("https_proxy" nil) ("HTTPS_PROXY" nil)
+           ("all_proxy" nil) ("ALL_PROXY" nil)
+           ("no_proxy" nil) ("NO_PROXY" nil))
+         (lambda ()
+           (let* ((cfg (make-http-proxy-config :system nil
+                                               :system-automatic-p t
+                                               :proxy nil))
+                  (client (make-http-client hb :proxy cfg :pool nil))
+                  (res (await (get-async (fixture-url "/ok") :client client) :timeout 5.0)))
+             (ok (= 200 (response-status res)))
+             (ok (equalp (babel:string-to-octets "ok") (response-body res)))
+             (ok (and *fixture-last-request-target*
+                      (>= (length *fixture-last-request-target*) 7)
+                      (string-equal "http://" *fixture-last-request-target*
+                                    :end2 7))))))))))
