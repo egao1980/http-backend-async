@@ -104,6 +104,19 @@
         (when (typep res 'http-response)
           (close (response-body res)))))))
 
+(deftest declared-content-length-over-limit
+  (testing "Content-Length over :max-response-body-octets is refused at the head, with no body"
+    (let ((reply (%join-octets
+                  (%raw-head "HTTP/1.1 200 OK" "Content-Length: 20000000"))))
+      (let ((res (%raw-get reply :defaults '(:max-response-body-octets 1000))))
+        (ok (%too-large-p res :max-response-body-octets) (format nil "got ~A" res))
+        (ok (and (typep res 'http-response-too-large)
+                 (= 1000 (http-response-too-large-limit res)))))))
+  (testing "a Content-Length at the limit is read normally"
+    (let ((reply (%join-octets (%raw-head "HTTP/1.1 200 OK" "Content-Length: 2") "ok")))
+      (let ((res (%raw-get reply :defaults '(:max-response-body-octets 2))))
+        (ok (%ok-response-p res) (format nil "got ~A" res))))))
+
 (defun %gzip-times (octets &optional (times 1))
   (loop repeat times
         do (setf octets (encode-content-codings '(:gzip) octets)))

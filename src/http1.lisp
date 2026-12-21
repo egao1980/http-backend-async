@@ -341,13 +341,15 @@
           (setf (gethash "transfer-encoding" headers) "chunked")
           (remhash "transfer-encoding" headers)))))
 
-(defun make-response-accumulator (&key on-headers no-body-p limits)
+(defun make-response-accumulator (&key on-headers no-body-p limits streamed-body-p)
   "Return (values http headers-ht body-vector finished-fn parser-fn set-body-fn
    headers-done-fn close-delimited-fn).
 
    NO-BODY-P: the request was HEAD. Its response, like any 204 or 304, ends
    with the header block (RFC 9110 §6.4.1, §9.3.2) whatever Content-Length
    says; waiting for that many body octets hung until the timeout.
+   STREAMED-BODY-P: the body is handed to the caller as a stream, so the
+   body limit does not refuse its Content-Length.
 
    Interim responses (1xx but 101: 100 Continue, 103 Early Hints) come
    before the final one and are skipped (RFC 9110 §15.2): fast-http would
@@ -412,26 +414,37 @@
              http
              :header-callback
              (guarded
-               (lambda (h)
-                 (maphash (lambda (k v)
-                            (setf (gethash (string-downcase k) headers) v))
-                          h)
-                 (%apply-transfer-codings headers)
-                 (setf headers-done t)
-                 (let ((status (fast-http:http-status http)))
-                   (cond
-                     ((or no-body-p (member status '(204 304)))
-                      (setf finished t))
-                     ((and (>= status 200)
-                           (null (fast-http:http-content-length http))
-                           (not (fast-http:http-chunked-p http)))
-                      (setf close-delimited t))))
-                 (when on-headers
-                   (funcall on-headers http headers))))
+              (lambda (h)
+                (maphash (lambda (k v)
+                           (setf (gethash (string-downcase k) headers) v))
+                         h)
+                (%apply-transfer-codings headers)
+                (setf headers-done t)
+                (let ((status (fast-http:http-status http)))
+                  (cond
+                    ((or no-body-p (member status '(204 304)))
+                     (setf finished t))
+                    ((and (>= status 200)
+                          (null (fast-http:http-content-length http))
+                          (not (fast-http:http-chunked-p http)))
+                     (setf close-delimited t)))
+                  (when (and max-body
+                             (not streamed-body-p)
+                             (not no-body-p)
+                             (not (member status '(204 304)))
+                             (not (fast-http:http-chunked-p http))
+                             (let ((cl (fast-http:http-content-length http)))
+                               (and cl (> cl max-body))))
+                    (error 'http-response-too-large
+                           :limit-name :max-response-body-octets :limit max-body
+                           :detail "declared Content-Length over the limit"
+                           :message "declared Content-Length over the limit")))
+                (when on-headers
+                  (funcall on-headers http headers))))
              :body-callback
              (guarded
-               (lambda (data start end)
-                 (funcall body-fn data start end)))
+              (lambda (data start end)
+                (funcall body-fn data start end)))
              :finish-callback
              ;; A close-delimited body ends at EOF, not where the read did.
              (lambda () (unless close-delimited (setf finished t))))))

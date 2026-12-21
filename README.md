@@ -94,6 +94,13 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.7.6
+
+- A response read whole whose `Content-Length` exceeds
+  `:max-response-body-octets` is refused at the header block with
+  `http-response-too-large` instead of waiting for the body (#161), matching
+  http-backend-dexador. `:want-stream t` bodies keep no body limit.
+
 ## Fixes in 0.7.5
 
 - A blocking `send` on the shared I/O group now carries the caller's `let`
