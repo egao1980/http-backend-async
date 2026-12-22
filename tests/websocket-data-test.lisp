@@ -10,6 +10,8 @@
 (defstruct ws-fix
   (lock (stack-concurrency:make-lock :name "ws-fix"))
   (mode :echo)                          ; :echo or :record
+  (auto-credit t)                       ; hand DATA credit back immediately
+  (data-octets 0)                       ; raw DATA payload received
   (messages '())                        ; received, newest first
   (pongs '())
   (close nil)                           ; (code reason) of the client's Close
@@ -102,9 +104,17 @@
     (http2/core:send-headers stream '((:status "200")) :end-stream nil)
     (http2/core:flush-http2-data connection)))
 
-(defmethod http2/core:apply-data-frame ((stream ws-fixture-stream) data start end)
+(defun %ws-fix-credit (n)
+  "Send N octets of flow-control credit on the fixture's stream and connection."
+  (let ((fix *ws-fix*))
+    (http2/core:write-window-update-frame (ws-fix-connection fix) n)
+    (http2/core:write-window-update-frame (ws-fix-stream fix) n)
+    (http2/core:flush-http2-data (ws-fix-connection fix))))
+
+(defmethod http2/core:apply-data-frame :around ((stream ws-fixture-stream) data start end)
   (let ((connection (http2/core:get-connection stream))
-        (in (ws-fixture-in stream)))
+        (in (ws-fixture-in stream))
+        (n (- end start)))
     (loop for i from start below end do (vector-push-extend (aref data i) in))
     (loop for size = (%fixture-frame-size in (fill-pointer in))
           while (and size (ws-fixture-parser stream))
@@ -112,27 +122,30 @@
                (replace in in :start2 size)
                (decf (fill-pointer in) size)
                (funcall (ws-fixture-parser stream) frame)))
-    ;; hand the credit back at once: the client may send far past 64 KiB
-    (when (> end start)
-      (http2/core:write-window-update-frame connection (- end start))
-      (http2/core:write-window-update-frame stream (- end start))
-      (http2/core:flush-http2-data connection))))
+    (when (plusp n)
+      (stack-concurrency:with-lock ((ws-fix-lock *ws-fix*))
+        (incf (ws-fix-data-octets *ws-fix*) n))
+      ;; by default hand the credit back at once: the client may send far past 64 KiB
+      (when (ws-fix-auto-credit *ws-fix*)
+        (http2/core:write-window-update-frame connection n)
+        (http2/core:write-window-update-frame stream n)
+        (http2/core:flush-http2-data connection)))))
 
 (defmethod http2/core:peer-ends-http-stream ((stream ws-fixture-stream))
   (setf (ws-fix-ended *ws-fix*) t))
 
-(defun call-with-ws-origin (fn &key (mode :echo))
+(defun call-with-ws-origin (fn &key (mode :echo) (auto-credit t))
   "Run the WebSocket origin on a loopback port; call FN with its wss:// URL."
-  (setf *ws-fix* (make-ws-fix :mode mode))
-    (multiple-value-bind (server url)
-        (http2/server:start 0 :dispatcher 'http2/server:detached-tls-threaded-dispatcher
-                              :host "127.0.0.1"
-                              :connection-class 'ws-fixture-connection
-                              :certificate-file (%test-cert "origin.crt")
-                              :private-key-file (%test-cert "origin.key"))
-      (unwind-protect
-           (funcall fn (format nil "wss://127.0.0.1:~D/ws" (puri:uri-port url)))
-        (ignore-errors (http2/server:stop server)))))
+  (setf *ws-fix* (make-ws-fix :mode mode :auto-credit auto-credit))
+  (multiple-value-bind (server url)
+      (http2/server:start 0 :dispatcher 'http2/server:detached-tls-threaded-dispatcher
+                            :host "127.0.0.1"
+                            :connection-class 'ws-fixture-connection
+                            :certificate-file (%test-cert "origin.crt")
+                            :private-key-file (%test-cert "origin.key"))
+    (unwind-protect
+         (funcall fn (format nil "wss://127.0.0.1:~D/ws" (puri:uri-port url)))
+      (ignore-errors (http2/server:stop server)))))
 
 (defun %wait-for (predicate &optional (seconds 10))
   "Poll PREDICATE until true or SECONDS pass → its value."
@@ -142,7 +155,7 @@
         do (sleep 0.02)
         finally (return v)))
 
-(defmacro with-ws-connection ((conn received &key (mode :echo)) &body body)
+(defmacro with-ws-connection ((conn received &key (mode :echo) (auto-credit t)) &body body)
   "Connect to a fresh WebSocket origin; RECEIVED is a cons box holding the
    client's received messages (newest first)."
   `(if (not (member :http/2 (backend-ws-transports (make-async-backend))))
@@ -157,7 +170,7 @@
                                     (lambda (m) (push m (car ,received))))
               (unwind-protect (progn ,@body)
                 (ignore-errors (ws-protocol:close-connection ,conn))))))
-        :mode ,mode)))
+        :mode ,mode :auto-credit ,auto-credit)))
 
 (defun %octet-pattern (n seed)
   (let ((v (make-array n :element-type '(unsigned-byte 8))))
@@ -171,6 +184,26 @@
       (ok (%wait-for (lambda () (car received)))
           "the echo came back")
       (ok (equalp msg (first (car received))) "octet for octet"))))
+
+(deftest ws-send-respects-http2-window
+  "#155: DATA frames wait for WINDOW_UPDATE once the peer's 65535-byte window closes."
+  (with-ws-connection (conn received :mode :record :auto-credit nil)
+    (let ((msg (%octet-pattern 200000 7))
+          (frame-octets (+ 14 200000)) ; binary client frame: header + 8-byte length + mask
+          (sent (lambda ()
+                  (stack-concurrency:with-lock ((ws-fix-lock *ws-fix*))
+                    (ws-fix-data-octets *ws-fix*)))))
+      (ws-protocol:send-binary conn msg)
+      (ok (%wait-for (lambda () (>= (funcall sent) 65535)) 10)
+          (format nil "sent ~D before credit" (funcall sent)))
+      (sleep 0.1)
+      (ok (= 65535 (funcall sent))
+          (format nil "held at ~D before credit" (funcall sent)))
+      (%ws-fix-credit 200000)
+      (ok (%wait-for (lambda () (find msg (ws-fix-messages *ws-fix*) :test #'equalp)) 10)
+          "the whole message arrived after WINDOW_UPDATE")
+      (ok (= frame-octets (funcall sent))
+          (format nil "sent ~D of ~D frame octets" (funcall sent) frame-octets)))))
 
 (deftest ws-back-to-back-messages-are-not-overwritten
   "#152: 50 messages of 20 KB sent at once all arrive, in order, whole."

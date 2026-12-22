@@ -96,6 +96,8 @@
    (phase :initform :ws-open :accessor async-ws-phase)
    (out :initform nil :accessor async-ws-out)
    (out-pos :initform 0 :accessor async-ws-out-pos)
+   (pending :initform nil :accessor async-ws-pending
+            :documentation "Frames waiting for the HTTP/2 send window: (frame . offset) entries in order.")
    (recv-buf :initform (make-array 65536 :element-type '(unsigned-byte 8))
              :reader async-ws-recv-buf)
    (handlers :initform (make-hash-table :test #'eq) :accessor async-ws-handlers)
@@ -142,13 +144,50 @@
         out))))
 
 (defun %async-ws-queue-frame (conn data type &key code)
-  "Queue one frame on CONN's HTTP/2 stream (DATA frames of 16 KiB at most).
-   Loop thread only; %ASYNC-WS-SERVICE-OUT writes it."
+  "Queue one WebSocket frame for CONN's HTTP/2 stream. Loop thread only;
+   %ASYNC-WS-FEED-PENDING writes it as DATA frames while the peer's window
+   allows, in order."
   (ensure-fast-websocket)
   (let ((frame (funcall (symbol-function (%fw-sym "COMPOSE-FRAME"))
                         data :type type :code code :masking t)))
-    (h2-write-data (async-ws-h2-session conn) (async-ws-h2-stream conn) frame
-                   :end-stream nil)))
+    (setf (async-ws-pending conn)
+          (nconc (async-ws-pending conn) (list (cons frame 0))))
+    frame))
+
+(defun %h2-stream-window (stream)
+  "The peer's HTTP/2 send window for STREAM: the smaller of the stream and
+connection windows (0 when the peer has not credited any octets)."
+  (let ((available (find-symbol "AVAILABLE-WINDOW-SIZE" :http2/core)))
+    (if (and available (fboundp available))
+        (max 0 (funcall available stream))
+        most-positive-fixnum)))
+
+(defun %async-ws-feed-pending (conn)
+  "Move CONN's queued WebSocket frames into the HTTP/2 pump as DATA frames of
+at most 16 KiB while the peer's stream and connection windows allow. A frame
+that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread only."
+  (let ((stream (async-ws-h2-stream conn))
+        (session (async-ws-h2-session conn)))
+    (loop
+      with queue = (async-ws-pending conn)
+      for entry = (first queue)
+      while entry
+      do (let* ((frame (car entry))
+                (pos (cdr entry))
+                (remaining (- (length frame) pos))
+                (window (%h2-stream-window stream))
+                (n (min remaining 16384 window)))
+           (when (<= n 0) (return))
+           (h2-write-data session stream
+                          (if (and (zerop pos) (= n (length frame)))
+                              frame
+                              (subseq frame pos (+ pos n)))
+                          :end-stream nil)
+           (let ((next (+ pos n)))
+             (if (>= next (length frame))
+                 (setf queue (rest queue)
+                       (async-ws-pending conn) queue)
+                 (setf (cdr entry) next)))))))
 
 (defun %async-ws-fire-close (conn code reason)
   "Fire :CLOSE once."
@@ -312,16 +351,24 @@
         (t (setf (async-ws-out conn) nil
                  (async-ws-out-pos conn) 0))))))
 
-(defun %async-ws-service-out (conn)
+(defun %async-ws-service-out (conn &key read-want-write)
   "Write what CONN has pending, then arm its fd: :READ when all is written,
-   :READ-WRITE while output waits, so a partial write goes on as soon as the
-   socket takes more (#152). After a finished closing handshake: tear down."
+   :READ-WRITE while output waits (or TLS asked for a write during a read),
+   so a partial write goes on as soon as the socket takes more (#152). After a
+   finished closing handshake: tear down once the queued frames are out."
+  (%async-ws-feed-pending conn)
   (let ((state (%async-ws-flush-out conn)))
-    (if (and (eq state :drained) (async-ws-close-after-flush-p conn))
-        (%async-ws-teardown conn)
-        (%async-ws-arm-io conn
-                          (if (eq state :drained) :read :read-write)
-                          (%async-ws-io-callback conn)))))
+    (cond
+      ((and (eq state :drained)
+            (null (async-ws-pending conn))
+            (async-ws-close-after-flush-p conn))
+       (%async-ws-teardown conn))
+      (t
+       (%async-ws-arm-io conn
+                         (cond (read-want-write :read-write)
+                               ((eq state :drained) :read)
+                               (t :read-write))
+                         (%async-ws-io-callback conn))))))
 
 (defun %ws-frame-size (buf start end)
   "Octets of the RFC 6455 frame at START in BUF (header included), or NIL
@@ -783,11 +830,14 @@
     (%async-ws-teardown conn :reason "poll error")
     (return-from %async-ws-on-io nil))
   (handler-case
-      (progn
+      (let ((read-want-write nil))
         (loop
           (multiple-value-bind (n want)
               (tls-read-octets (async-ws-tls conn) (async-ws-recv-buf conn))
             (cond
+              ((eq want :want-write)
+               (setf read-want-write t)
+               (return))
               ((or want (null n)) (return))
               ((zerop n)
                (%async-ws-teardown conn :reason "eof")
@@ -799,7 +849,7 @@
                (when (or (%async-ws-drain-payload conn)
                          (async-ws-closed-p conn))
                  (return-from %async-ws-on-io nil))))))
-        (%async-ws-service-out conn))
+        (%async-ws-service-out conn :read-want-write read-want-write))
     (error (e)
       (%async-ws-fire conn :error e)
       (%async-ws-teardown conn :reason (princ-to-string e)))))
