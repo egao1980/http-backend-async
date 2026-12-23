@@ -79,8 +79,7 @@
    the connection opens.")
 
 (defvar *ws-close-timeout* 5
-  "Seconds CLOSE-CONNECTION waits for the peer's Close before it closes the
-   socket anyway (#153).")
+  "Seconds allowed for the closing handshake, including a blocked Close reply.")
 
 (defclass async-ws-connection (ws-protocol:ws-connection)
   ((event-backend :initarg :event-backend :reader async-ws-event-backend)
@@ -195,12 +194,20 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
     (setf (async-ws-close-fired-p conn) t)
     (%async-ws-fire conn :close :code code :reason reason)))
 
-(defun %async-ws-send-close (conn code reason)
-  "Queue our Close frame once (CODE NIL: 1000), state :CLOSING."
+(defun %async-ws-send-close (conn code reason &optional (timeout *ws-close-timeout*))
+  "Queue one Close and bound the handshake even when DATA has no credit."
   (unless (async-ws-close-sent-p conn)
     (setf (async-ws-close-sent-p conn) t
           (ws-protocol:%connection-ready-state conn) :closing)
-    (%async-ws-queue-frame conn (or reason "") :close :code code)))
+    (%async-ws-queue-frame conn (or reason "") :close :code code)
+    ;; Peer replies and protocol errors can also wait forever for WINDOW_UPDATE.
+    (setf (async-ws-close-timer conn)
+          (sleep* (async-ws-event-backend conn) (async-ws-event-loop conn) timeout
+                  :callback
+                  (lambda ()
+                    (setf (async-ws-close-timer conn) nil)
+                    (unless (async-ws-closed-p conn)
+                      (%async-ws-teardown conn :code code :reason "close timeout")))))))
 
 (defun %async-ws-peer-close (conn code reason)
   "The peer's Close: fire :CLOSE with its code and reason, echo it (unless
@@ -284,6 +291,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
   (setf (async-ws-tls conn) nil)
   (ignore-errors (close-socket (async-ws-socket conn)))
   (setf (async-ws-socket conn) nil
+        (async-ws-pending conn) nil
         (async-ws-closed-p conn) t
         (ws-protocol:%connection-ready-state conn) :closed)
   (%async-ws-fire-close conn code reason)
@@ -898,19 +906,9 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                      (async-ws-close-sent-p connection))
            (handler-case
                (progn
-                 (%async-ws-send-close connection code reason)
+                 (%async-ws-send-close connection code reason timeout)
                  (when (async-ws-close-received-p connection)
                    (setf (async-ws-close-after-flush-p connection) t))
-                 (setf (async-ws-close-timer connection)
-                       (sleep* (async-ws-event-backend connection)
-                               (async-ws-event-loop connection)
-                               timeout
-                               :callback
-                               (lambda ()
-                                 (setf (async-ws-close-timer connection) nil)
-                                 (unless (async-ws-closed-p connection)
-                                   (%async-ws-teardown connection
-                                                       :code code :reason "close timeout")))))
                  (%async-ws-service-out connection))
              (error (e)
                (%async-ws-fire connection :error e)

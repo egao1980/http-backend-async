@@ -239,6 +239,31 @@
       (ok (eql 1001 (first (ws-fix-close *ws-fix*)))
           (format nil "echoed code ~S" (ws-fix-close *ws-fix*))))))
 
+(deftest ws-peer-close-at-zero-window
+  "A blocked Close echo must either flush on credit or time out (#175)."
+  (dolist (credit '(t nil))
+    (with-ws-connection (conn received :mode :record :auto-credit nil)
+      (let ((closes 0))
+        (ws-protocol:on-event conn :close
+                              (lambda (&key code reason)
+                                (declare (ignore code reason))
+                                (incf closes)))
+        ;; The masked client header takes eight bytes at this payload length.
+        (ws-protocol:send-binary conn (%octet-pattern (- 65535 8) 7))
+        (ok (%wait-for (lambda ()
+                         (stack-concurrency:with-lock ((ws-fix-lock *ws-fix*))
+                           (= 65535 (ws-fix-data-octets *ws-fix*))))))
+        (%ws-fix-write (%ws-fix-frame "bye" :close :code 1001))
+        (ok (%wait-for (lambda () (plusp closes))))
+        (ok (null (ws-fix-close *ws-fix*)))
+        (when credit (%ws-fix-credit 128))
+        (ok (%wait-for (lambda () (eq :closed (ws-protocol:ready-state conn))))
+            "the connection closed even when no more credit arrived")
+        (ok (= 1 closes))
+        (if credit
+            (ok (%wait-for (lambda () (eql 1001 (first (ws-fix-close *ws-fix*))))))
+            (ok (null (ws-fix-close *ws-fix*))))))))
+
 (deftest ws-close-sends-code-and-reason
   "#153: CLOSE-CONNECTION :CODE :REASON reaches the server."
   (with-ws-connection (conn received)
