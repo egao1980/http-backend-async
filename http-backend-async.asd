@@ -64,8 +64,8 @@
   :in-order-to ((test-op (test-op "http-backend-async/tests"))))
 
 (defsystem "http-backend-async/tests"
-  :depends-on ("http-backend-async" "event-protocol/promises" "rove"
-               (:version "rove-fixtures" "0.1.1")
+  :depends-on ("http-backend-async" "event-protocol/promises" (:version "rove" "0.15.1")
+               (:version "rove-fixtures" "0.1.2")
                "babel" "concurrency-protocol" "usocket" "ws-protocol"
                "trivial-gray-streams"
                ;; encoded-stream-test: br next to gzip, and the flushed fixtures
