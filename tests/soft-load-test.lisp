@@ -43,3 +43,25 @@
         (sb-int:unencapsulate 'asdf:component-loaded-p 'soft-load-test)
         (sb-int:unencapsulate 'asdf:find-system 'soft-load-test)
         (sb-int:unencapsulate 'http-backend-async::soft-load-system 'soft-load-test)))))
+
+(deftest soft-load-inside-an-asdf-operation-does-not-operate
+  "#135: a soft load reached from inside a running ASDF operation (this
+   test-op, a consumer's) returns NIL and loads nothing: no recursive OPERATE."
+  (let ((inner "http-backend-async-tests-probe"))
+    (eval `(asdf:defsystem ,inner))
+    (unwind-protect
+         (let ((r (http-backend-async::soft-load-system inner)))
+           (if (and r (asdf:component-loaded-p inner))
+               (skip "not run inside an ASDF operation (asdf:test-system)")
+               (progn
+                 (ok (null r) (format nil "nested soft load → ~S" r))
+                 (ok (not (asdf:component-loaded-p inner))
+                     "the probe system was not loaded"))))
+      (asdf:clear-system inner))))
+
+(deftest h2-system-loads-http2-and-fast-websocket
+  "#135: http-backend-async/h2 brings HTTP/2 and RFC 8441 with it, so
+   ENSURE-HTTP2 finds them loaded and calls no ASDF."
+  (ok (asdf:component-loaded-p "http-backend-async/h2"))
+  (ok (ensure-http2))
+  (ok (member :http/2 (backend-ws-transports (make-async-backend)))))
