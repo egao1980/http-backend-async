@@ -94,6 +94,12 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Changes in 0.8.1
+
+- WebSocket `connect-async` compiles on CCL 1.14 arm64 again: the handshake
+  state lives in the connection object, so its closures stay under CCL's
+  30-value limit (#193). Before, CCL arm64 fell back to dexador.
+
 ## Changes in 0.8.0
 
 - Needs ws-protocol 0.8.0 and http-protocol 0.10.2.
