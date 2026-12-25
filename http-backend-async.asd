@@ -118,6 +118,7 @@
                (:file "shared-loop-bench")
                (:file "shared-loop-test")
                (:file "loop-group-test")
+               (:file "latency-test")
                (:file "soft-load-test")
                (:file "websocket-test")
                (:file "tls-options-test")
