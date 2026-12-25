@@ -88,12 +88,12 @@
    (socket :initarg :socket :accessor async-ws-socket)
    (tls :initarg :tls :accessor async-ws-tls)
    (fd :initarg :fd :accessor async-ws-fd)
-   (h2-pump :initarg :h2-pump :reader async-ws-h2-pump)
-   (h2-session :initarg :h2-session :reader async-ws-h2-session)
+   (h2-pump :initarg :h2-pump :accessor async-ws-h2-pump)
+   (h2-session :initarg :h2-session :accessor async-ws-h2-session)
    (h2-stream :initarg :h2-stream :accessor async-ws-h2-stream)
    (io-handle :initform nil :accessor async-ws-io-handle)
    (io-dir :initform nil :accessor async-ws-io-dir)
-   (phase :initform :ws-open :accessor async-ws-phase)
+   (phase :initarg :phase :initform :ws-open :accessor async-ws-phase)
    (out :initform nil :accessor async-ws-out)
    (out-pos :initform 0 :accessor async-ws-out-pos)
    (pending :initform nil :accessor async-ws-pending
@@ -482,21 +482,20 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
         (let* ((cb (or callback (lambda (c) (declare (ignore c)))))
                (eb-cb (or error-callback
                           (lambda (c) (warn "ws connect-async error: ~A" c))))
-               (verify (ws-client-verify client))
                (tls-context (%carried-tls-context)) ; the caller's, from a blocking CONNECT (#123)
-               (conn nil)
-               (sock nil)
-               (fd nil)
-               (tls nil)
-               (h2-pump nil)
-               (h2-session nil)
-               (h2-stream nil)
-               (phase :connecting)
-               (io-handle nil)
-               (io-dir nil)
-               (out nil)
-               (out-pos 0)
-               (recv-buf (make-array 65536 :element-type '(unsigned-byte 8)))
+               (conn (make-instance 'async-ws-connection
+                                    :url url
+                                    :ready-state :connecting
+                                    :event-backend event-backend
+                                    :event-loop event-loop
+                                    :socket nil :tls nil :fd nil
+                                    :h2-pump nil :h2-session nil :h2-stream nil
+                                    :phase :connecting
+                                    ;; NIL in the client: the backend default, read here on the caller's thread (#157)
+                                    :close-timeout (or (ws-protocol:ws-client-close-timeout client)
+                                                       *ws-close-timeout*)
+                                    :max-message-octets (or (ws-protocol:ws-client-max-message-octets client)
+                                                            *ws-max-message-octets*)))
                (timer nil)
                (finished-p nil)
                (client-headers
@@ -510,12 +509,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                                                 value
                                                 (princ-to-string value))))
                  :auth (ws-client-auth client)))
-               (protocols (ws-client-protocols client))
-               ;; NIL in the client: the backend default, read here on the caller's thread (#157)
-               (close-timeout (or (ws-protocol:ws-client-close-timeout client)
-                                  *ws-close-timeout*))
-               (max-message-octets (or (ws-protocol:ws-client-max-message-octets client)
-                                       *ws-max-message-octets*)))
+               (protocols (ws-client-protocols client)))
           ;; CR/LF in a handshake header or subprotocol (#151): refused before dialling.
           (handler-case
               (%check-request-head :connect (%request-target uri)
@@ -526,310 +520,305 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
             (http-protocol-error (e)
               (if error-callback (funcall error-callback e) (error e))
               (return-from connect-async nil)))
-          (labels
-              ((next-tick (fn)
-                 (sleep* event-backend event-loop 0 :callback fn))
-               (arm-io (direction)
-                 (unless fd
-                   (error 'ws-protocol:ws-connection-error
-                          :message "arm-io before connect"))
-                 (when finished-p (return-from arm-io nil))
-                 (cond
-                   ((and io-handle (eq io-dir direction)) nil)
-                   (io-handle
-                    (update-io event-backend io-handle direction)
-                    (setf io-dir direction))
-                   (t
-                    (setf io-dir direction
-                          io-handle (register-io event-backend event-loop fd
-                                                 direction #'on-io)))))
-               (arm-tls-want (want)
-                 (arm-io (ecase want
-                           (:want-read :read)
-                           (:want-write :write))))
-               (stop-io-and-timer ()
-                 (when io-handle
-                   (ignore-errors (cancel event-backend io-handle))
-                   (setf io-handle nil io-dir nil))
-                 (when timer
-                   (ignore-errors (cancel event-backend timer))
-                   (setf timer nil)))
-               (fail (condition)
-                 (unless finished-p
-                   (setf finished-p t)
-                   (stop-io-and-timer)
-                   (ignore-errors (tls-close tls))
-                   (ignore-errors (close-socket sock))
-                   (handler-case (funcall eb-cb condition)
-                     (error (e) (warn "ws error-callback failed: ~A" e)))))
-               (write-octets (octets from to)
-                 (multiple-value-bind (n want)
-                     (tls-write-octets tls octets from to)
+          (symbol-macrolet ((sock (async-ws-socket conn))
+                            (fd (async-ws-fd conn))
+                            (tls (async-ws-tls conn))
+                            (h2-pump (async-ws-h2-pump conn))
+                            (h2-session (async-ws-h2-session conn))
+                            (h2-stream (async-ws-h2-stream conn))
+                            (phase (async-ws-phase conn))
+                            (io-handle (async-ws-io-handle conn))
+                            (io-dir (async-ws-io-dir conn))
+                            (out (async-ws-out conn))
+                            (out-pos (async-ws-out-pos conn)))
+            (labels
+                ((next-tick (fn)
+                   (sleep* event-backend event-loop 0 :callback fn))
+                 (arm-io (direction)
+                   (unless fd
+                     (error 'ws-protocol:ws-connection-error
+                            :message "arm-io before connect"))
+                   (when finished-p (return-from arm-io nil))
                    (cond
-                     ((null n) (values from nil want))
-                     ((zerop n) (values from nil nil))
+                     ((and io-handle (eq io-dir direction)) nil)
+                     (io-handle
+                      (update-io event-backend io-handle direction)
+                      (setf io-dir direction))
                      (t
-                      (let ((pos (+ from n)))
-                        (values pos (>= pos to) nil))))))
-               (flush-out ()
-                 (loop
-                   (when (or (null out) (>= out-pos (length out)))
-                     (setf out nil out-pos 0)
-                     (when (h2-pump-pending-out-p h2-pump)
-                       (setf out (h2-pump-take-out h2-pump) out-pos 0))
-                     (unless out (return t)))
-                   (multiple-value-bind (pos done want)
-                       (write-octets out out-pos (length out))
-                     (setf out-pos pos)
-                     (cond
-                       (want (arm-tls-want want) (return nil))
-                       ((not done) (return nil))
-                       (t (setf out nil out-pos 0))))))
-               (deliver-open ()
-                 (unless finished-p
-                   (setf finished-p t)
-                   (when timer
-                     (ignore-errors (cancel event-backend timer))
-                     (setf timer nil))
-                   (setf conn
-                         (make-instance 'async-ws-connection
-                                        :url url
-                                        :ready-state :open
-                                        :event-backend event-backend
-                                        :event-loop event-loop
-                                        :socket sock
-                                        :tls tls
-                                        :fd fd
-                                        :h2-pump h2-pump
-                                        :h2-session h2-session
-                                        :h2-stream h2-stream
-                                        :max-message-octets max-message-octets
-                                        :close-timeout close-timeout))
-                   (setf (async-ws-io-handle conn) io-handle
-                         (async-ws-io-dir conn) io-dir
-                         (async-ws-phase conn) :ws-open
-                         (async-ws-out conn) out
-                         (async-ws-out-pos conn) out-pos)
-                   (%async-ws-install-parser conn)
-                   ;; Re-arm with connection steady-state callback.
+                      (setf io-dir direction
+                            io-handle (register-io event-backend event-loop fd
+                                                   direction #'on-io)))))
+                 (arm-tls-want (want)
+                   (arm-io (ecase want
+                             (:want-read :read)
+                             (:want-write :write))))
+                 (stop-io-and-timer ()
                    (when io-handle
                      (ignore-errors (cancel event-backend io-handle))
-                     (setf (async-ws-io-handle conn) nil
-                           (async-ws-io-dir conn) nil
-                           io-handle nil
-                           io-dir nil))
-                   (%async-ws-arm-io conn :read
-                                     (%async-ws-io-callback conn))
-                   (%async-ws-fire conn :open)
-                   ;; DATA that came with the 200, and frames queued since: read and
-                   ;; write them now, not on the next socket event.
-                   (let ((c conn))
-                     (next-tick (lambda () (%async-ws-on-io c :ok))))
-                   (handler-case (funcall cb conn)
-                     (error (e) (warn "ws callback failed: ~A" e)))))
-               (begin-h2 ()
-                 (setf h2-pump (make-instance 'async-h2-pump-stream)
-                       h2-session (make-async-h2-session
-                                   h2-pump :stream-class 'async-h2-ws-stream)
-                       out (h2-pump-take-out h2-pump)
-                       out-pos 0
-                       phase :h2-settings)
-                 (arm-io :write)
-                 (next-tick (lambda () (on-io :ok))))
-               (open-connect ()
-                 (setf h2-stream
-                       (let* ((connection (async-h2-session-connection h2-session))
-                              (open (%h2-sym "OPEN-HTTP2-STREAM" :http2/core))
-                              (fields (%http2-headers-for-lib
-                                       (make-extended-connect-ws-headers
-                                        uri
-                                        :headers client-headers
-                                        :protocols protocols))))
-                         (funcall open connection fields
-                                  :end-stream nil :end-headers t))
-                       out (or (and (h2-pump-pending-out-p h2-pump)
-                                    (h2-pump-take-out h2-pump))
-                               out)
-                       out-pos 0
-                       phase :h2-connect-write)
-                 (arm-io :write)
-                 (next-tick (lambda () (on-io :ok))))
-               (do-tls-hs ()
-                 (loop
-                   (ecase (tls-handshake-step tls)
-                     (:done
-                      (let ((alpn (tls-selected-alpn tls)))
-                        (unless (equal alpn "h2")
-                          (return
-                           (fail (make-condition
-                                  'ws-transport-not-available
-                                  :requested :http/2
-                                  :message
-                                  (format nil "ALPN ~S (want h2)" alpn)))))
-                        (return (begin-h2))))
-                     (:want-read (arm-io :read) (return))
-                     (:want-write (arm-io :write) (return)))))
-               (do-h2-settings ()
-                 "Flush preface/SETTINGS; wait for ENABLE_CONNECT_PROTOCOL=1."
-                 (unless (flush-out)
-                   (return-from do-h2-settings))
-                 (loop
-                   (when (h2-session-enable-connect-protocol-p h2-session)
-                     (return (open-connect)))
+                     (setf io-handle nil io-dir nil))
+                   (when timer
+                     (ignore-errors (cancel event-backend timer))
+                     (setf timer nil)))
+                 (fail (condition)
+                   (unless finished-p
+                     (setf finished-p t)
+                     (stop-io-and-timer)
+                     (ignore-errors (tls-close tls))
+                     (ignore-errors (close-socket sock))
+                     (handler-case (funcall eb-cb condition)
+                       (error (e) (warn "ws error-callback failed: ~A" e)))))
+                 (write-octets (octets from to)
                    (multiple-value-bind (n want)
-                       (tls-read-octets tls recv-buf)
+                       (tls-write-octets tls octets from to)
                      (cond
-                       (want (arm-tls-want want) (return))
-                       ((null n) (arm-io :read) (return))
-                       ((zerop n)
-                        (return (fail (make-condition
-                                       'ws-protocol:ws-connection-error
-                                       :message "EOF waiting for ENABLE_CONNECT"))))
+                       ((null n) (values from nil want))
+                       ((zerop n) (values from nil nil))
                        (t
-                        (h2-pump-feed-in h2-pump recv-buf n)
-                        (handler-case (h2-process-pending h2-session)
-                          (error (e)
-                            (return (fail (make-condition
-                                           'ws-protocol:ws-connection-error
-                                           :message (princ-to-string e))))))
-                        (when (h2-pump-pending-out-p h2-pump)
-                          (setf out (h2-pump-take-out h2-pump)
-                                out-pos 0
-                                phase :h2-settings)
-                          (arm-io :write)
-                          (return (do-h2-settings)))
-                        (when (h2-session-enable-connect-protocol-p h2-session)
-                          (return (open-connect)))
-                        (arm-io :read)
-                        (return))))))
-               (do-h2-connect-write ()
-                 (unless (flush-out)
-                   (return-from do-h2-connect-write))
-                 (setf phase :h2-connect-read)
-                 (arm-io :read)
-                 (do-h2-connect-read))
-               (do-h2-connect-read ()
-                 (loop
-                   (when (and h2-stream (h2-ws-got-headers-p h2-stream))
-                     (let* ((get-status (%h2-sym "GET-STATUS" :http2/client :http2/core))
-                            (status-s (funcall get-status h2-stream))
-                            (status (ignore-errors
-                                      (parse-integer (princ-to-string status-s)))))
-                       (unless (and status (<= 200 status 299))
-                         (return
-                          (fail (make-condition
-                                 'ws-protocol:ws-handshake-error
-                                 :message
-                                 (format nil "Extended CONNECT status ~A (want 2xx)"
-                                         status-s)))))
-                       (return (deliver-open))))
-                   (multiple-value-bind (n want)
-                       (tls-read-octets tls recv-buf)
-                     (cond
-                       (want (arm-tls-want want) (return))
-                       ((null n) (arm-io :read) (return))
-                       ((zerop n)
-                        (return (fail (make-condition
-                                       'ws-protocol:ws-handshake-error
-                                       :message "EOF during Extended CONNECT"))))
-                       (t
-                        (h2-pump-feed-in h2-pump recv-buf n)
-                        (handler-case (h2-process-pending h2-session)
-                          (error (e)
-                            (return (fail (make-condition
-                                           'ws-protocol:ws-handshake-error
-                                           :message (princ-to-string e))))))
-                        (when (h2-pump-pending-out-p h2-pump)
-                          (setf out (h2-pump-take-out h2-pump)
-                                out-pos 0
-                                phase :h2-connect-write)
-                          (arm-io :write)
-                          (return (do-h2-connect-write)))
-                        (when (and h2-stream (h2-ws-got-headers-p h2-stream))
-                          (return (do-h2-connect-read)))
-                        (arm-io :read)
-                        (return))))))
-               (on-connected ()
-                 (set-socket-nonblocking sock t)
-                 (setf tls (make-tls-session fd host
-                                             :verify verify
-                                             :alpn-protocols '("h2")
-                                             :context tls-context)
-                       phase :tls-hs)
-                 (arm-io :write)
-                 (next-tick (lambda () (on-io :ok))))
-               (do-connect ()
-                 (handler-case
-                     (multiple-value-bind (usock status)
-                         (tcp-connect-nb host port
-                                         :timeout 30.0
-                                         :on-async
-                                         (lambda (usock condition)
-                                           ;; Worker thread (no nonblocking connect
-                                           ;; on this Lisp, #139): hop onto the loop.
-                                           (let ((thunk
-                                                   (lambda ()
-                                                     (cond
-                                                       (finished-p (close-socket usock))
-                                                       (condition
-                                                        (fail (make-condition
-                                                               'ws-protocol:ws-connection-error
-                                                               :message (princ-to-string condition))))
-                                                       (t (adopt-socket usock :connected))))))
-                                             (handler-case
-                                                 (event-protocol:wake-call event-backend event-loop thunk)
-                                               (event-protocol:unsupported-operation ()
-                                                 (defer event-backend event-loop thunk)
-                                                 (ignore-errors (wake event-backend event-loop)))))))
-                       (setf phase :connecting)
-                       (unless (eq status :async)
-                         (adopt-socket usock status)))
-                   (error (e)
-                     (fail (make-condition 'ws-protocol:ws-connection-error
-                                           :message (princ-to-string e))))))
-               (adopt-socket (usock status)
-                 (handler-case
-                     (progn
-                       (setf sock usock
-                             fd (socket-fd sock)
-                             phase :connecting)
-                       (ecase status
-                         (:connected (on-connected))
-                         (:pending (arm-io :write))))
-                   (error (e)
-                     (fail (make-condition 'ws-protocol:ws-connection-error
-                                           :message (princ-to-string e))))))
-               (on-io (status &optional code)
-                 (when finished-p (return-from on-io nil))
-                 (when (eq status :error)
-                   (return-from on-io
-                     (fail (make-condition 'ws-protocol:ws-connection-error
-                                           :message (poll-error-message code)))))
-                 (handler-case
-                     (ecase phase
-                       (:connecting
-                        (when (tcp-connect-finish sock)
-                          (on-connected)))
-                       (:tls-hs (do-tls-hs))
-                       (:h2-settings (do-h2-settings))
-                       (:h2-connect-write (do-h2-connect-write))
-                       (:h2-connect-read (do-h2-connect-read)))
-                   (ws-protocol:ws-error (e) (fail e))
-                   (http-error (e) (fail e))
-                   (error (e)
-                     (fail (make-condition 'ws-protocol:ws-connection-error
-                                           :message (princ-to-string e)))))))
-            (with-event-backend (event-backend)
-              (with-event-loop-var (event-loop)
-                (setf timer
-                      (sleep* event-backend event-loop 30.0
-                              :callback
-                              (lambda ()
-                                (fail (make-condition
-                                       'ws-protocol:ws-handshake-error
-                                       :message "Extended CONNECT timed out")))))
-                (defer event-backend event-loop #'do-connect)))
-            t))))))
+                        (let ((pos (+ from n)))
+                          (values pos (>= pos to) nil))))))
+                 (flush-out ()
+                   (loop
+                     (when (or (null out) (>= out-pos (length out)))
+                       (setf out nil out-pos 0)
+                       (when (h2-pump-pending-out-p h2-pump)
+                         (setf out (h2-pump-take-out h2-pump) out-pos 0))
+                       (unless out (return t)))
+                     (multiple-value-bind (pos done want)
+                         (write-octets out out-pos (length out))
+                       (setf out-pos pos)
+                       (cond
+                         (want (arm-tls-want want) (return nil))
+                         ((not done) (return nil))
+                         (t (setf out nil out-pos 0))))))
+                 (deliver-open ()
+                   (unless finished-p
+                     (setf finished-p t)
+                     (when timer
+                       (ignore-errors (cancel event-backend timer))
+                       (setf timer nil))
+                     ;; Opening: SOCK, TLS, PHASE, OUT … are already CONN's slots (the
+                     ;; SYMBOL-MACROLET around these LABELS). The LABELS close over CONN, not
+                     ;; over each value, so CCL 1.14 arm64 compiles them (#193, as SEND-ASYNC #101).
+                     (setf (ws-protocol:ready-state conn) :open)
+                     (setf phase :ws-open)
+                     (%async-ws-install-parser conn)
+                     ;; Re-arm with connection steady-state callback.
+                     (when io-handle
+                       (ignore-errors (cancel event-backend io-handle))
+                       (setf io-handle nil
+                             io-dir nil))
+                     (%async-ws-arm-io conn :read
+                                       (%async-ws-io-callback conn))
+                     (%async-ws-fire conn :open)
+                     ;; DATA that came with the 200, and frames queued since: read and
+                     ;; write them now, not on the next socket event.
+                     (let ((c conn))
+                       (next-tick (lambda () (%async-ws-on-io c :ok))))
+                     (handler-case (funcall cb conn)
+                       (error (e) (warn "ws callback failed: ~A" e)))))
+                 (begin-h2 ()
+                   (setf h2-pump (make-instance 'async-h2-pump-stream)
+                         h2-session (make-async-h2-session
+                                     h2-pump :stream-class 'async-h2-ws-stream)
+                         out (h2-pump-take-out h2-pump)
+                         out-pos 0
+                         phase :h2-settings)
+                   (arm-io :write)
+                   (next-tick (lambda () (on-io :ok))))
+                 (open-connect ()
+                   (setf h2-stream
+                         (let* ((connection (async-h2-session-connection h2-session))
+                                (open (%h2-sym "OPEN-HTTP2-STREAM" :http2/core))
+                                (fields (%http2-headers-for-lib
+                                         (make-extended-connect-ws-headers
+                                          uri
+                                          :headers client-headers
+                                          :protocols protocols))))
+                           (funcall open connection fields
+                                    :end-stream nil :end-headers t))
+                         out (or (and (h2-pump-pending-out-p h2-pump)
+                                      (h2-pump-take-out h2-pump))
+                                 out)
+                         out-pos 0
+                         phase :h2-connect-write)
+                   (arm-io :write)
+                   (next-tick (lambda () (on-io :ok))))
+                 (do-tls-hs ()
+                   (loop
+                     (ecase (tls-handshake-step tls)
+                       (:done
+                        (let ((alpn (tls-selected-alpn tls)))
+                          (unless (equal alpn "h2")
+                            (return
+                             (fail (make-condition
+                                    'ws-transport-not-available
+                                    :requested :http/2
+                                    :message
+                                    (format nil "ALPN ~S (want h2)" alpn)))))
+                          (return (begin-h2))))
+                       (:want-read (arm-io :read) (return))
+                       (:want-write (arm-io :write) (return)))))
+                 (do-h2-settings ()
+                   "Flush preface/SETTINGS; wait for ENABLE_CONNECT_PROTOCOL=1."
+                   (unless (flush-out)
+                     (return-from do-h2-settings))
+                   (loop
+                     (when (h2-session-enable-connect-protocol-p h2-session)
+                       (return (open-connect)))
+                     (multiple-value-bind (n want)
+                         (tls-read-octets tls (async-ws-recv-buf conn))
+                       (cond
+                         (want (arm-tls-want want) (return))
+                         ((null n) (arm-io :read) (return))
+                         ((zerop n)
+                          (return (fail (make-condition
+                                         'ws-protocol:ws-connection-error
+                                         :message "EOF waiting for ENABLE_CONNECT"))))
+                         (t
+                          (h2-pump-feed-in h2-pump (async-ws-recv-buf conn) n)
+                          (handler-case (h2-process-pending h2-session)
+                            (error (e)
+                              (return (fail (make-condition
+                                             'ws-protocol:ws-connection-error
+                                             :message (princ-to-string e))))))
+                          (when (h2-pump-pending-out-p h2-pump)
+                            (setf out (h2-pump-take-out h2-pump)
+                                  out-pos 0
+                                  phase :h2-settings)
+                            (arm-io :write)
+                            (return (do-h2-settings)))
+                          (when (h2-session-enable-connect-protocol-p h2-session)
+                            (return (open-connect)))
+                          (arm-io :read)
+                          (return))))))
+                 (do-h2-connect-write ()
+                   (unless (flush-out)
+                     (return-from do-h2-connect-write))
+                   (setf phase :h2-connect-read)
+                   (arm-io :read)
+                   (do-h2-connect-read))
+                 (do-h2-connect-read ()
+                   (loop
+                     (when (and h2-stream (h2-ws-got-headers-p h2-stream))
+                       (let* ((get-status (%h2-sym "GET-STATUS" :http2/client :http2/core))
+                              (status-s (funcall get-status h2-stream))
+                              (status (ignore-errors
+                                        (parse-integer (princ-to-string status-s)))))
+                         (unless (and status (<= 200 status 299))
+                           (return
+                            (fail (make-condition
+                                   'ws-protocol:ws-handshake-error
+                                   :message
+                                   (format nil "Extended CONNECT status ~A (want 2xx)"
+                                           status-s)))))
+                         (return (deliver-open))))
+                     (multiple-value-bind (n want)
+                         (tls-read-octets tls (async-ws-recv-buf conn))
+                       (cond
+                         (want (arm-tls-want want) (return))
+                         ((null n) (arm-io :read) (return))
+                         ((zerop n)
+                          (return (fail (make-condition
+                                         'ws-protocol:ws-handshake-error
+                                         :message "EOF during Extended CONNECT"))))
+                         (t
+                          (h2-pump-feed-in h2-pump (async-ws-recv-buf conn) n)
+                          (handler-case (h2-process-pending h2-session)
+                            (error (e)
+                              (return (fail (make-condition
+                                             'ws-protocol:ws-handshake-error
+                                             :message (princ-to-string e))))))
+                          (when (h2-pump-pending-out-p h2-pump)
+                            (setf out (h2-pump-take-out h2-pump)
+                                  out-pos 0
+                                  phase :h2-connect-write)
+                            (arm-io :write)
+                            (return (do-h2-connect-write)))
+                          (when (and h2-stream (h2-ws-got-headers-p h2-stream))
+                            (return (do-h2-connect-read)))
+                          (arm-io :read)
+                          (return))))))
+                 (on-connected ()
+                   (set-socket-nonblocking sock t)
+                   (setf tls (make-tls-session fd host
+                                               :verify (ws-client-verify client)
+                                               :alpn-protocols '("h2")
+                                               :context tls-context)
+                         phase :tls-hs)
+                   (arm-io :write)
+                   (next-tick (lambda () (on-io :ok))))
+                 (do-connect ()
+                   (handler-case
+                       (multiple-value-bind (usock status)
+                           (tcp-connect-nb host port
+                                           :timeout 30.0
+                                           :on-async
+                                           (lambda (usock condition)
+                                             ;; Worker thread (no nonblocking connect
+                                             ;; on this Lisp, #139): hop onto the loop.
+                                             (let ((thunk
+                                                     (lambda ()
+                                                       (cond
+                                                         (finished-p (close-socket usock))
+                                                         (condition
+                                                          (fail (make-condition
+                                                                 'ws-protocol:ws-connection-error
+                                                                 :message (princ-to-string condition))))
+                                                         (t (adopt-socket usock :connected))))))
+                                               (handler-case
+                                                   (event-protocol:wake-call event-backend event-loop thunk)
+                                                 (event-protocol:unsupported-operation ()
+                                                   (defer event-backend event-loop thunk)
+                                                   (ignore-errors (wake event-backend event-loop)))))))
+                         (setf phase :connecting)
+                         (unless (eq status :async)
+                           (adopt-socket usock status)))
+                     (error (e)
+                       (fail (make-condition 'ws-protocol:ws-connection-error
+                                             :message (princ-to-string e))))))
+                 (adopt-socket (usock status)
+                   (handler-case
+                       (progn
+                         (setf sock usock
+                               fd (socket-fd sock)
+                               phase :connecting)
+                         (ecase status
+                           (:connected (on-connected))
+                           (:pending (arm-io :write))))
+                     (error (e)
+                       (fail (make-condition 'ws-protocol:ws-connection-error
+                                             :message (princ-to-string e))))))
+                 (on-io (status &optional code)
+                   (when finished-p (return-from on-io nil))
+                   (when (eq status :error)
+                     (return-from on-io
+                       (fail (make-condition 'ws-protocol:ws-connection-error
+                                             :message (poll-error-message code)))))
+                   (handler-case
+                       (ecase phase
+                         (:connecting
+                          (when (tcp-connect-finish sock)
+                            (on-connected)))
+                         (:tls-hs (do-tls-hs))
+                         (:h2-settings (do-h2-settings))
+                         (:h2-connect-write (do-h2-connect-write))
+                         (:h2-connect-read (do-h2-connect-read)))
+                     (ws-protocol:ws-error (e) (fail e))
+                     (http-error (e) (fail e))
+                     (error (e)
+                       (fail (make-condition 'ws-protocol:ws-connection-error
+                                             :message (princ-to-string e)))))))
+              (with-event-backend (event-backend)
+                (with-event-loop-var (event-loop)
+                  (setf timer
+                        (sleep* event-backend event-loop 30.0
+                                :callback
+                                (lambda ()
+                                  (fail (make-condition
+                                         'ws-protocol:ws-handshake-error
+                                         :message "Extended CONNECT timed out")))))
+                  (defer event-backend event-loop #'do-connect)))
+              t)))))))
 
 ;;; Steady-state I/O after open (loop thread).
 
