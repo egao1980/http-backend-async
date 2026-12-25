@@ -1,5 +1,13 @@
 (in-package #:http-backend-async/tests)
 
+(deftest accept-encoding-is-silent-about-a-missing-optional-coding
+  "#179: snappy (or another optional coding) not loaded is left out of
+   Accept-Encoding without a warning."
+  (let ((warnings '()))
+    (handler-bind ((warning (lambda (w) (push w warnings) (muffle-warning w))))
+      (http-backend-async::%accept-encoding-header :default))
+    (ok (null warnings) (format nil "~{~A~^; ~}" warnings))))
+
 ;;; http-protocol#47: a text/event-stream with Content-Encoding gzip (the
 ;;; Anthropic API answers so) must reach the reader one event at a time, as
 ;;; an identity body does (#70). The origin flushes one compressed block per
