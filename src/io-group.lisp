@@ -61,6 +61,7 @@
     http-protocol:*max-content-codings*
     *async-body-queue-limit*
     *strict-tls-eof*
+    *retry-stale-non-idempotent*
     *pool-idle-limit*
     *probe-idle-sockets*
     *h2-max-streams-per-connection*

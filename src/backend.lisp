@@ -35,6 +35,7 @@
 
 (defmethod make-http-client ((backend async-backend) &rest keys
                              &key (strict-tls-eof nil strict-p)
+                               (retry-stale-non-idempotent nil retry-p)
                                (io-loop :shared)
                                (io-threads nil threads-p)
                                (max-in-flight nil max-p)
@@ -50,6 +51,13 @@
    read when a request starts. Kept in HTTP-CLIENT-DEFAULTS, so
    :DEFAULTS (:STRICT-TLS-EOF T) says the same.
 
+   :RETRY-STALE-NON-IDEMPOTENT (#77). T: a request of any method (POST,
+   PATCH) that was written whole on a reused HTTP/1.1 socket and read EOF
+   before any response octet is sent once more on a new connection, when
+   its body can be sent again (not a stream). NIL: idempotent methods only.
+   Omitted: *RETRY-STALE-NON-IDEMPOTENT* (NIL), read when a request starts.
+   Kept in HTTP-CLIENT-DEFAULTS like :STRICT-TLS-EOF.
+
    :IO-LOOP (#105). :SHARED (default): blocking requests run on the
    process-wide I/O thread of the event backend. :OWN: the client gets an
    ASYNC-IO-GROUP of its own (its thread starts with the first request);
@@ -64,6 +72,9 @@
   (let ((extra '()))
     (when strict-p
       (setf extra (list* :strict-tls-eof (and strict-tls-eof t) extra)))
+    (when retry-p
+      (setf extra (list* :retry-stale-non-idempotent (and retry-stale-non-idempotent t)
+                         extra)))
     (when (or (eq io-loop :own) threads-p max-p max-host-p)
       (setf extra
             (list* :io-group
@@ -78,10 +89,11 @@
         (apply #'call-next-method backend
                :defaults (append extra
                                  (alexandria:remove-from-plist
-                                  defaults :strict-tls-eof :io-group))
+                                  defaults :strict-tls-eof :retry-stale-non-idempotent
+                                  :io-group))
                (alexandria:remove-from-plist
-                keys :strict-tls-eof :defaults :io-loop :io-threads
-                :max-in-flight :max-in-flight-per-host))
+                keys :strict-tls-eof :retry-stale-non-idempotent :defaults :io-loop
+                :io-threads :max-in-flight :max-in-flight-per-host))
         (apply #'call-next-method backend
                (alexandria:remove-from-plist
                 keys :io-loop :io-threads :max-in-flight :max-in-flight-per-host)))))
@@ -134,6 +146,11 @@
   "CLIENT's :STRICT-TLS-EOF, else *STRICT-TLS-EOF*."
   (let ((defaults (and client (http-client-defaults client))))
     (getf defaults :strict-tls-eof *strict-tls-eof*)))
+
+(defun client-retry-stale-non-idempotent-p (client)
+  "CLIENT's :RETRY-STALE-NON-IDEMPOTENT, else *RETRY-STALE-NON-IDEMPOTENT*."
+  (let ((defaults (and client (http-client-defaults client))))
+    (and (getf defaults :retry-stale-non-idempotent *retry-stale-non-idempotent*) t)))
 
 (defun make-async-backend ()
   "→ a new ASYNC-BACKEND. The content codings (chipz gzip / deflate, brotli,
@@ -443,6 +460,7 @@ reader never waits on a request that no longer runs.")
   replay-octets
   response-octets-seen
   stale-retried-p
+  retry-any-method-p
   version-pref
   negotiated-version
   h2-mux
@@ -547,6 +565,7 @@ reader never waits on a request that no longer runs.")
                             (replay-octets (%ss-replay-octets st))
                             (response-octets-seen (%ss-response-octets-seen st))
                             (stale-retried-p (%ss-stale-retried-p st))
+                            (retry-any-method-p (%ss-retry-any-method-p st))
                             (version-pref (%ss-version-pref st))
                             (negotiated-version (%ss-negotiated-version st))
                             (h2-mux (%ss-h2-mux st))
@@ -623,6 +642,8 @@ reader never waits on a request that no longer runs.")
                   ;; any response octet.
                   replay-octets nil
                   response-octets-seen 0
+                  retry-any-method-p
+                  (client-retry-stale-non-idempotent-p client)
                   stale-retried-p nil
                   version-pref (effective-http-version client request)
                   negotiated-version :http/1.1
@@ -828,19 +849,22 @@ reader never waits on a request that no longer runs.")
                          reuse-ok-p nil))
                  (stale-pooled-p ()
                    "T when this HTTP/1.1 request went out on a pooled socket, no
-                  response octet came back, and it may be sent again: the
-                  server closed the idle connection (Keep-Alive timeout)
-                  before it read the request. Only idempotent methods with a
-                  replayable body (RFC 9110 §9.2.2), and only once."
+  response octet came back, and it may be sent again: the
+  server closed the idle connection (Keep-Alive timeout)
+  before it read the request. Only idempotent methods with a
+  replayable body (RFC 9110 §9.2.2), and only once. A client
+  made with :RETRY-STALE-NON-IDEMPOTENT T replays any method,
+  once it was written whole (#77)."
                    (and from-pool-p
                         (not stale-retried-p)
                         (null h2-mux)
                         (zerop response-octets-seen)
                         (not stream-body-p)
                         (or replay-octets req-octets)
-                        (member (string-upcase (string method))
-                                '("GET" "HEAD" "OPTIONS" "TRACE" "PUT" "DELETE")
-                                :test #'string=)))
+                        (or (member (string-upcase (string method))
+                                    '("GET" "HEAD" "OPTIONS" "TRACE" "PUT" "DELETE")
+                                    :test #'string=)
+                            (and retry-any-method-p (eq phase :read)))))
                  (retry-on-fresh-connection ()
                    "Drop the stale pooled socket and send the request again on a
                   new connection. The request timer keeps running."

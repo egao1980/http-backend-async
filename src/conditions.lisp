@@ -8,6 +8,13 @@
    without TLS close_notify ends a close-delimited response body like a clean
    close. T: it fails the response with TLS-RAGGED-EOF-ERROR.")
 
+(defvar *retry-stale-non-idempotent* nil
+  "Default for a client made without :RETRY-STALE-NON-IDEMPOTENT (#77). NIL:
+   only an idempotent request (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) is sent
+   again when a reused HTTP/1.1 socket reads EOF before any response octet.
+   T: any method is, once, when it was written whole and its body can be
+   sent again (not a stream).")
+
 (define-condition tls-ragged-eof-error (http-tls-error http-incomplete-response)
   ((response :initarg :response :initform nil
              :reader tls-ragged-eof-error-response
