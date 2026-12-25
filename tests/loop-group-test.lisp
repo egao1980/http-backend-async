@@ -267,3 +267,22 @@
                       (make-condition 'io-loop-error
                                       :cause (make-condition 'simple-error
                                                              :format-control "boom"))))))
+
+(deftest await-cell-delivers-once
+  "#186: the first delivery wins, from another thread too; a dead deliverer
+   fails the wait with IO-LOOP-ERROR."
+  (let ((cell (http-backend-async::%make-await)))
+    (stack-concurrency:make-thread
+     (lambda () (sleep 0.05) (http-backend-async::%await-deliver cell :first nil)))
+    (ok (equal (multiple-value-list (http-backend-async::%await-wait cell))
+               '(:first nil)))
+    (ng (http-backend-async::%await-deliver cell :second nil))
+    (ok (eq (http-backend-async::%await-wait cell) :first)))
+  (let ((cell (http-backend-async::%make-await))
+        (e (make-condition 'simple-error :format-control "boom")))
+    (ok (http-backend-async::%await-deliver cell nil e))
+    (ok (eq (nth-value 1 (http-backend-async::%await-wait cell)) e)))
+  (let ((cell (http-backend-async::%make-await)))
+    (ok (typep (nth-value 1 (http-backend-async::%await-wait cell :alive-p (constantly nil)))
+               'io-loop-error))
+    (ng (http-backend-async::%await-deliver cell :late nil))))

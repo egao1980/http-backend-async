@@ -942,33 +942,23 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
   (ensure-http2)
   (ensure-fast-websocket)
   (ignore-errors (%ensure-h2-ws-stream-class)) ; connect-async reports a missing one
-  (let* ((worker (%group-take-worker group))
-         (lock (stack-concurrency:make-lock :name "async-ws-connect"))
-         (cv (stack-concurrency:make-condition-variable :name "async-ws-connect"))
-         (result nil) (err nil) (done nil))
+  (let ((worker (%group-take-worker group))
+        (cell (%make-await)))
     (multiple-value-bind (syms vals) (%capture-specials)
-      (flet ((deliver (c e)
-               (stack-concurrency:with-lock (lock)
-                 (unless done
-                   (setf result c err e done t)
-                   (stack-concurrency:condition-notify cv)))))
-        (%worker-submit
-         worker
-         (lambda ()
-           (progv syms vals
-             (handler-case
-                 (connect-async backend client url
-                                :transport transport
-                                :callback (lambda (c) (deliver c nil))
-                                :error-callback (lambda (e) (deliver nil e)))
-               (error (e) (deliver nil e))))))
-        (stack-concurrency:with-lock (lock)
-          (loop until done
-                do (stack-concurrency:condition-wait cv lock :timeout 1)
-                   (unless (or done (%worker-alive-p worker))
-                     (setf err (make-condition 'io-loop-error) done t))))
-        (when err (error err))
-        result))))
+      (%worker-submit
+       worker
+       (lambda ()
+         (progv syms vals
+           (handler-case
+               (connect-async backend client url
+                              :transport transport
+                              :callback (lambda (c) (%await-deliver cell c nil))
+                              :error-callback (lambda (e) (%await-deliver cell nil e)))
+             (error (e) (%await-deliver cell nil e)))))))
+    (multiple-value-bind (result err)
+        (%await-wait cell :alive-p (lambda () (%worker-alive-p worker)))
+      (when err (error err))
+      result)))
 
 (defvar *pump-stop-timeout* 5
   "Seconds %STOP-PUMP waits for a loop pump thread to end.")
@@ -1008,11 +998,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
   (let ((had-context (and event-protocol:*event-backend*
                           event-protocol:*event-loop*)))
     (multiple-value-bind (event-backend event-loop) (%ensure-event-context)
-      (let ((result nil)
-            (err nil)
-            (done nil)
-            (lock (stack-concurrency:make-lock :name "async-ws-connect"))
-            (cv (stack-concurrency:make-condition-variable :name "async-ws-connect"))
+      (let ((cell (%make-await))
             (owns-loop (not had-context)))
         (with-event-backend (event-backend)
           (with-event-loop-var (event-loop)
@@ -1021,16 +1007,10 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
              :transport transport
              :callback
              (lambda (c)
-               (stack-concurrency:with-lock (lock)
-                 (setf result c
-                       (async-ws-owns-loop-p c) owns-loop
-                       done t)
-                 (stack-concurrency:condition-notify cv)))
+               (setf (async-ws-owns-loop-p c) owns-loop)
+               (%await-deliver cell c nil))
              :error-callback
-             (lambda (e)
-               (stack-concurrency:with-lock (lock)
-                 (setf err e done t)
-                 (stack-concurrency:condition-notify cv))))
+             (lambda (e) (%await-deliver cell nil e)))
             (let ((pump
                     (when owns-loop
                       (stack-concurrency:make-thread
@@ -1045,11 +1025,14 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                        :name "async-ws-event-loop"))))
               ;; If OWNS-LOOP is NIL, caller must already be pumping the loop
               ;; (do not call blocking CONNECT on the loop thread — deadlock).
-              (loop until done do (sleep 0.01))
-              (when err
-                (when owns-loop
-                  (%stop-pump event-backend event-loop pump))
-                (error err))
-              (when pump
-                (setf (async-ws-loop-thread result) pump))
-              result)))))))
+              (multiple-value-bind (result err)
+                  (%await-wait cell :alive-p (and pump
+                                                  (lambda ()
+                                                    (stack-concurrency:thread-alive-p pump))))
+                (when err
+                  (when owns-loop
+                    (%stop-pump event-backend event-loop pump))
+                  (error err))
+                (when pump
+                  (setf (async-ws-loop-thread result) pump))
+                result))))))))
