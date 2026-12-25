@@ -94,6 +94,25 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Changes in 0.8.0
+
+- Needs ws-protocol 0.8.0 and http-protocol 0.10.2.
+- WebSocket: `send-text`, `send-binary` and `ping` on a closed connection
+  signal `ws-connection-closed` (CONTINUE drops the message) (#121).
+- WebSocket: honours the client's `max-message-octets` (close 1009) and
+  `close-timeout` from `make-ws-client` (#157).
+- New system `http-backend-async/h2` (http2 + fast-websocket): depend on it
+  to get HTTP/2 and RFC 8441 without a load at request time (#135).
+- `make-http-client ... :retry-stale-non-idempotent t` (or
+  `*retry-stale-non-idempotent*`) replays a POST once when a pooled
+  connection turns out closed before any response octet (#77). Off by
+  default: only for servers where a replay is safe.
+- No warning about a missing optional coding in `Accept-Encoding` (#179).
+- Loopback latency check: on Windows a request takes 0.2-0.6 ms (#178).
+- Internal: request state declared once (#180); one await cell for blocking
+  waits, WebSocket `connect` no longer polls (#186); image-dump test runs
+  under cl-repo's output translations (#188).
+
 ## Fixes in 0.7.6
 
 - A response read whole whose `Content-Length` exceeds
