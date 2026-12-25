@@ -1,11 +1,11 @@
 (defsystem "http-backend-async"
-  :version "0.7.8"
+  :version "0.8.0"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "http-protocol" "0.10.0")
+  :depends-on ((:version "http-protocol" "0.10.2")
                (:version "event-protocol" "0.7.3")
-               "ws-protocol"
+               (:version "ws-protocol" "0.8.0")
                (:version "http-encoding-chipz" "0.1.2")
                "quri"
                "fast-http"
@@ -63,6 +63,16 @@
                (:file "sync"))
   :in-order-to ((test-op (test-op "http-backend-async/tests"))))
 
+;; HTTP/2 and RFC 8441 WebSocket without ASDF at request time (#135): a
+;; consumer that wants them depends on this system. Without it the backend
+;; soft-loads http2/client and fast-websocket on first use, and inside a
+;; running ASDF operation does not load them at all (HTTP/1.1 only).
+(defsystem "http-backend-async/h2"
+  :description "http-backend-async with HTTP/2 (http2/client) and RFC 8441 WebSocket (fast-websocket) loaded"
+  :author "Nikolai Matiushev"
+  :license "MIT"
+  :depends-on ("http-backend-async" "http2/client" "fast-websocket"))
+
 (defsystem "http-backend-async/tests"
   :depends-on ("http-backend-async" "event-protocol/promises" (:version "rove" "0.15.1")
                (:version "rove-fixtures" "0.1.2")
@@ -73,8 +83,7 @@
                ;; the optional HTTP/2 and RFC 8441 code under test: loaded
                ;; here, so ENSURE-HTTP2 / ENSURE-FAST-WEBSOCKET find them
                ;; loaded and do not call ASDF inside the test-op
-               "http2/client" "fast-websocket"
-               "http2/server/threaded"
+               "http-backend-async/h2" "http2/server/threaded"
                ;; image-dump-test: child Lisps
                (:version "process-protocol" "0.5.0")
                "process-backend-uiop")
@@ -109,6 +118,7 @@
                (:file "shared-loop-bench")
                (:file "shared-loop-test")
                (:file "loop-group-test")
+               (:file "latency-test")
                (:file "soft-load-test")
                (:file "websocket-test")
                (:file "tls-options-test")

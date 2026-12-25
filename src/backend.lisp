@@ -35,6 +35,7 @@
 
 (defmethod make-http-client ((backend async-backend) &rest keys
                              &key (strict-tls-eof nil strict-p)
+                               (retry-stale-non-idempotent nil retry-p)
                                (io-loop :shared)
                                (io-threads nil threads-p)
                                (max-in-flight nil max-p)
@@ -50,6 +51,13 @@
    read when a request starts. Kept in HTTP-CLIENT-DEFAULTS, so
    :DEFAULTS (:STRICT-TLS-EOF T) says the same.
 
+   :RETRY-STALE-NON-IDEMPOTENT (#77). T: a request of any method (POST,
+   PATCH) that was written whole on a reused HTTP/1.1 socket and read EOF
+   before any response octet is sent once more on a new connection, when
+   its body can be sent again (not a stream). NIL: idempotent methods only.
+   Omitted: *RETRY-STALE-NON-IDEMPOTENT* (NIL), read when a request starts.
+   Kept in HTTP-CLIENT-DEFAULTS like :STRICT-TLS-EOF.
+
    :IO-LOOP (#105). :SHARED (default): blocking requests run on the
    process-wide I/O thread of the event backend. :OWN: the client gets an
    ASYNC-IO-GROUP of its own (its thread starts with the first request);
@@ -64,6 +72,9 @@
   (let ((extra '()))
     (when strict-p
       (setf extra (list* :strict-tls-eof (and strict-tls-eof t) extra)))
+    (when retry-p
+      (setf extra (list* :retry-stale-non-idempotent (and retry-stale-non-idempotent t)
+                         extra)))
     (when (or (eq io-loop :own) threads-p max-p max-host-p)
       (setf extra
             (list* :io-group
@@ -78,10 +89,11 @@
         (apply #'call-next-method backend
                :defaults (append extra
                                  (alexandria:remove-from-plist
-                                  defaults :strict-tls-eof :io-group))
+                                  defaults :strict-tls-eof :retry-stale-non-idempotent
+                                  :io-group))
                (alexandria:remove-from-plist
-                keys :strict-tls-eof :defaults :io-loop :io-threads
-                :max-in-flight :max-in-flight-per-host))
+                keys :strict-tls-eof :retry-stale-non-idempotent :defaults :io-loop
+                :io-threads :max-in-flight :max-in-flight-per-host))
         (apply #'call-next-method backend
                (alexandria:remove-from-plist
                 keys :io-loop :io-threads :max-in-flight :max-in-flight-per-host)))))
@@ -134,6 +146,11 @@
   "CLIENT's :STRICT-TLS-EOF, else *STRICT-TLS-EOF*."
   (let ((defaults (and client (http-client-defaults client))))
     (getf defaults :strict-tls-eof *strict-tls-eof*)))
+
+(defun client-retry-stale-non-idempotent-p (client)
+  "CLIENT's :RETRY-STALE-NON-IDEMPOTENT, else *RETRY-STALE-NON-IDEMPOTENT*."
+  (let ((defaults (and client (http-client-defaults client))))
+    (and (getf defaults :retry-stale-non-idempotent *retry-stale-non-idempotent*) t)))
 
 (defun make-async-backend ()
   "→ a new ASYNC-BACKEND. The content codings (chipz gzip / deflate, brotli,
@@ -385,77 +402,105 @@ reader never waits on a request that no longer runs.")
               (secs (timeout-read tm))
               (secs (timeout-total tm))))))
 
-(defstruct (send-state (:constructor %make-send-state ())
-                       (:conc-name %ss-)
-                       (:copier nil)
-                       (:predicate nil))
-  "One SEND-ASYNC request's mutable state. Its LABELS reach it through
-   SYMBOL-MACROLET under the old variable names, so each closure captures ST
-   instead of dozens of variables: CCL 1.14's arm64 compiler cannot compile
-   a closure over 30 or more values (http-backend-async#101)."
-  tls-opts   ; the client's TLS options, read once: (pool-tag context peer-check client)
-  limits     ; %CLIENT-RESPONSE-LIMITS, read once (#154)
-  https
-  verify
-  handle
-  sock
-  fd
-  tls
-  io-dir
-  cookie-jar
-  ae
-  headers
-  body-octets
-  body-stream-src
-  chunked-p
-  stream-body-p
-  chunk-frame
-  body-read-buf
-  phase
-  wpos
-  req-octets
-  recv-buf
-  http
-  hdrs
-  body
-  finishedp
-  parse!
-  set-body-fn
-  close-delimited-fn
-  body-feed
-  streaming-final-p
-  headers-delivered-p
-  read-paused-p
-  route
-  pool-key*
-  previous-pool-key
-  connect-step
-  connect-out
-  connect-wpos
-  connect-in
-  socks-step
-  socks-out
-  socks-wpos
-  socks-in
-  keep-alive-p
-  reuse-ok-p
-  from-pool-p
-  replay-octets
-  response-octets-seen
-  stale-retried-p
-  version-pref
-  negotiated-version
-  h2-mux
-  io-cell
-  h2-req-stream
-  h2-body-buf
-  h2-callback-finished-p
-  h2-req-end-p
-  h2-waited-p
-  streamed-response
-  connect-limit
-  read-limit
-  last-activity)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defparameter +send-state-slots+
+    '((tls-opts nil)  ; the client's TLS options, read once: (pool-tag context peer-check client carried)
+      (limits nil)    ; %CLIENT-RESPONSE-LIMITS, read once (#154)
+      (https nil)
+      (verify nil)
+      (handle nil)
+      (sock nil)
+      (fd nil)
+      (tls nil)
+      (io-dir nil)
+      (cookie-jar nil)
+      (ae nil)
+      (headers nil)
+      (body-octets #())
+      (body-stream-src nil)
+      (chunked-p nil)
+      (stream-body-p nil)  ; stream upload (chunked or content-length)
+      (chunk-frame nil)
+      (body-read-buf (make-array *http-stream-buffer-size* :element-type '(unsigned-byte 8)))
+      (phase :connect)
+      (wpos 0)
+      (req-octets nil)
+      (recv-buf (make-array 65536 :element-type '(unsigned-byte 8)))
+      (http nil)
+      (hdrs nil)
+      (body nil)
+      (finishedp nil)
+      (parse! nil)
+      (set-body-fn nil)
+      (close-delimited-fn (constantly nil))
+      (body-feed nil)
+      (streaming-final-p nil)
+      (headers-delivered-p nil)
+      (read-paused-p nil)
+      (route nil)
+      (pool-key* nil)
+      (previous-pool-key nil)
+      ;; HTTPS via HTTP proxy: CONNECT, then TLS
+      (connect-step nil)
+      (connect-out nil)
+      (connect-wpos 0)
+      (connect-in (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+      (socks-step nil)
+      (socks-out nil)
+      (socks-wpos 0)
+      (socks-in (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+      ;; A pool: advertise keep-alive; release only when the response also
+      ;; allows reuse (the fixture often sends Connection: close).
+      (keep-alive-p nil)
+      (reuse-ok-p nil)
+      (from-pool-p nil)
+      ;; Stale keep-alive (#55): the request octets, kept for one replay on a
+      ;; fresh socket when a pooled one reads EOF before any response octet.
+      (replay-octets nil)
+      (response-octets-seen 0)
+      (stale-retried-p nil)
+      (retry-any-method-p nil)  ; opt-in replay of any method (#77)
+      (version-pref nil)
+      (negotiated-version :http/1.1)
+      ;; The H2-MUX carrying this request's stream. The mux owns the socket;
+      ;; this request only sees its stream hooks.
+      (h2-mux nil)
+      ;; (CAR IO-CELL) set: the registered IO callback forwards to the mux
+      ;; that adopted this request's handle.
+      (io-cell nil)
+      (h2-req-stream nil)
+      (h2-body-buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+      (h2-callback-finished-p nil)
+      (h2-req-end-p nil)
+      (h2-waited-p nil)  ; T once this request queued for a stream on a full mux
+      (streamed-response nil)
+      ;; Connect / read watchdog (protocol HTTP-TIMEOUT phases)
+      (connect-limit nil)
+      (read-limit nil)
+      (last-activity (get-internal-real-time)))
+    "SEND-STATE's slots, (NAME INITFORM) each: the one place a request field
+   is declared (#180). The struct and WITH-SEND-STATE are made from it."))
+
+(macrolet ((define-send-state ()
+             `(defstruct (send-state (:constructor %make-send-state)
+                                     (:conc-name %ss-)
+                                     (:copier nil)
+                                     (:predicate nil))
+                "One SEND-ASYNC request's mutable state. Its LABELS reach it through
+   WITH-SEND-STATE under the slot names, so each closure captures ST instead
+   of dozens of variables: CCL 1.14's arm64 compiler cannot compile a
+   closure over 30 or more values (http-backend-async#101)."
+                ,@+send-state-slots+)))
+  (define-send-state))
+
+(defmacro with-send-state ((st) &body body)
+  "BODY with each SEND-STATE slot of ST as a SYMBOL-MACROLET of its name."
+  `(symbol-macrolet
+       ,(loop for (name) in +send-state-slots+
+              collect `(,name (,(intern (format nil "%SS-~A" (symbol-name name))
+                                        :http-backend-async)
+                               ,st)))
+     ,@body))
 
 (defmethod send-async ((backend async-backend) client request
                        &key callback error-callback)
@@ -478,172 +523,39 @@ reader never waits on a request that no longer runs.")
          (strict-tls-eof-p (client-strict-tls-eof-p client)))
     (multiple-value-bind (host port scheme) (%uri-host-port uri)
       (multiple-value-bind (event-backend event-loop) (%ensure-event-context)
-        (let ((st (%make-send-state)))
+        (let ((st (%make-send-state
+                   ;; CARRIED: the caller's cl+ssl global context when a blocking SEND
+                   ;; brought it to the I/O thread (#123). It keeps its connections
+                   ;; in a pool of their own.
+                   :tls-opts (let ((carried (%carried-tls-context)))
+                               (list (concatenate 'string (client-pool-tag client)
+                                                  (%objects-pool-tag (and carried (list carried))))
+                                     (or (client-tls-option client :tls-context) carried)
+                                     (client-tls-option client :tls-peer-check)
+                                     client
+                                     carried))
+                   :limits (loop for key in '(:max-response-header-octets :max-interim-responses
+                                              :max-response-body-octets :max-content-codings)
+                                 append (list key (client-response-limit client key)))
+                   :https (string-equal scheme "https")
+                   :verify (http-client-verify client)
+                   :handle (make-instance 'async-request-handle
+                                          :event-backend event-backend
+                                          :event-loop event-loop)
+                   :cookie-jar (resolve-cookie-jar client request :url (http-request-url request))
+                   :ae (%accept-encoding-header (http-request-accept-encoding request))
+                   :route (hop-route proxy-url uri)
+                   :keep-alive-p (not (null pool))
+                   :retry-any-method-p (client-retry-stale-non-idempotent-p client)
+                   :version-pref (effective-http-version client request))))
           ;; Read here, outside the LABELS: a new capture of CLIENT in them
           ;; crashes CCL 1.14 arm64 code (http-backend-async#101).
-          (setf (%ss-tls-opts st)
-                ;; CARRIED: the caller's cl+ssl global context when a blocking SEND
-                ;; brought it to the I/O thread (#123). It keeps its connections
-                ;; in a pool of their own.
-                (let ((carried (%carried-tls-context)))
-                  (list (concatenate 'string (client-pool-tag client)
-                                     (%objects-pool-tag (and carried (list carried))))
-                        (or (client-tls-option client :tls-context) carried)
-                        (client-tls-option client :tls-peer-check)
-                        client
-                        carried)))
-          (setf (%ss-limits st)
-                (loop for key in '(:max-response-header-octets :max-interim-responses
-                                   :max-response-body-octets :max-content-codings)
-                      append (list key (client-response-limit client key))))
           ;; The request's state lives in ST, not in closed-over variables:
           ;; CCL 1.14's arm64 compiler cannot compile a closure over 30 or
           ;; more values (http-backend-async#101). The names stay as before.
-          (symbol-macrolet ((https (%ss-https st))
-                            (verify (%ss-verify st))
-                            (handle (%ss-handle st))
-                            (sock (%ss-sock st))
-                            (fd (%ss-fd st))
-                            (tls (%ss-tls st))
-                            (io-dir (%ss-io-dir st))
-                            (cookie-jar (%ss-cookie-jar st))
-                            (ae (%ss-ae st))
-                            (headers (%ss-headers st))
-                            (body-octets (%ss-body-octets st))
-                            (body-stream-src (%ss-body-stream-src st))
-                            (chunked-p (%ss-chunked-p st))
-                            (stream-body-p (%ss-stream-body-p st))
-                            (chunk-frame (%ss-chunk-frame st))
-                            (body-read-buf (%ss-body-read-buf st))
-                            (phase (%ss-phase st))
-                            (wpos (%ss-wpos st))
-                            (req-octets (%ss-req-octets st))
-                            (recv-buf (%ss-recv-buf st))
-                            (http (%ss-http st))
-                            (hdrs (%ss-hdrs st))
-                            (body (%ss-body st))
-                            (finishedp (%ss-finishedp st))
-                            (parse! (%ss-parse! st))
-                            (set-body-fn (%ss-set-body-fn st))
-                            (close-delimited-fn (%ss-close-delimited-fn st))
-                            (body-feed (%ss-body-feed st))
-                            (streaming-final-p (%ss-streaming-final-p st))
-                            (headers-delivered-p (%ss-headers-delivered-p st))
-                            (read-paused-p (%ss-read-paused-p st))
-                            (route (%ss-route st))
-                            (pool-key* (%ss-pool-key* st))
-                            (previous-pool-key (%ss-previous-pool-key st))
-                            (connect-step (%ss-connect-step st))
-                            (connect-out (%ss-connect-out st))
-                            (connect-wpos (%ss-connect-wpos st))
-                            (connect-in (%ss-connect-in st))
-                            (socks-step (%ss-socks-step st))
-                            (socks-out (%ss-socks-out st))
-                            (socks-wpos (%ss-socks-wpos st))
-                            (socks-in (%ss-socks-in st))
-                            (keep-alive-p (%ss-keep-alive-p st))
-                            (reuse-ok-p (%ss-reuse-ok-p st))
-                            (from-pool-p (%ss-from-pool-p st))
-                            (replay-octets (%ss-replay-octets st))
-                            (response-octets-seen (%ss-response-octets-seen st))
-                            (stale-retried-p (%ss-stale-retried-p st))
-                            (version-pref (%ss-version-pref st))
-                            (negotiated-version (%ss-negotiated-version st))
-                            (h2-mux (%ss-h2-mux st))
-                            (io-cell (%ss-io-cell st))
-                            (h2-req-stream (%ss-h2-req-stream st))
-                            (h2-body-buf (%ss-h2-body-buf st))
-                            (h2-callback-finished-p (%ss-h2-callback-finished-p st))
-                            (h2-req-end-p (%ss-h2-req-end-p st))
-                            (h2-waited-p (%ss-h2-waited-p st))
-                            (streamed-response (%ss-streamed-response st))
-                            (connect-limit (%ss-connect-limit st))
-                            (read-limit (%ss-read-limit st))
-                            (last-activity (%ss-last-activity st)))
-            (setf https (string-equal scheme "https")
-                  verify (http-client-verify client)
-                  handle (make-instance 'async-request-handle
-                                        :event-backend event-backend
-                                        :event-loop event-loop)
-                  sock nil
-                  fd nil
-                  tls nil
-                  io-dir nil
-                  cookie-jar (resolve-cookie-jar client request
-                                                 :url (http-request-url request))
-                  ae (%accept-encoding-header
-                      (http-request-accept-encoding request))
-                  headers nil
-                  body-octets #()
-                  body-stream-src nil
-                  chunked-p nil
-                  ;; stream upload (chunked or content-length)
-                  stream-body-p nil
-                  chunk-frame nil
-                  body-read-buf (make-array *http-stream-buffer-size*
-                                            :element-type '(unsigned-byte 8))
-                  phase :connect
-                  wpos 0
-                  req-octets nil
-                  recv-buf (make-array 65536 :element-type '(unsigned-byte 8))
-                  http nil
-                  hdrs nil
-                  body nil
-                  finishedp nil
-                  parse! nil
-                  set-body-fn nil
-                  close-delimited-fn (constantly nil)
-                  body-feed nil
-                  streaming-final-p nil
-                  headers-delivered-p nil
-                  read-paused-p nil
-                  route (hop-route proxy-url uri)
-                  pool-key* (loop-pool-key (concatenate 'string (route-pool-key route)
-                                                        (first (%ss-tls-opts st)))
-                                           event-loop)
-                  previous-pool-key nil
-                  ;; HTTPS via HTTP proxy → CONNECT then TLS
-                  connect-step nil
-                  connect-out nil
-                  connect-wpos 0
-                  connect-in (make-array 0 :element-type '(unsigned-byte 8)
-                                           :adjustable t :fill-pointer 0)
-                  socks-step nil
-                  socks-out nil
-                  socks-wpos 0
-                  socks-in (make-array 0 :element-type '(unsigned-byte 8)
-                                         :adjustable t :fill-pointer 0)
-                  ;; Pool present → advertise keep-alive; release only when the
-                  ;; response also allows reuse (fixture often sends Connection: close).
-                  keep-alive-p (not (null pool))
-                  reuse-ok-p nil
-                  from-pool-p nil
-                  ;; Stale keep-alive (#55): the request octets, kept for one
-                  ;; replay on a fresh socket when a pooled one reads EOF before
-                  ;; any response octet.
-                  replay-octets nil
-                  response-octets-seen 0
-                  stale-retried-p nil
-                  version-pref (effective-http-version client request)
-                  negotiated-version :http/1.1
-                  ;; The H2-MUX carrying this request's stream. The mux owns the
-                  ;; socket; this closure only sees its stream hooks.
-                  h2-mux nil
-                  ;; (CAR IO-CELL) set → the registered IO callback forwards to the
-                  ;; mux that adopted this request's handle.
-                  io-cell nil
-                  h2-req-stream nil
-                  h2-body-buf (make-array 0 :element-type '(unsigned-byte 8)
-                                            :adjustable t :fill-pointer 0)
-                  h2-callback-finished-p nil
-                  h2-req-end-p nil
-                  ;; T once this request queued for a stream on a full mux.
-                  h2-waited-p nil
-                  streamed-response nil
-                  ;; Connect / read watchdog (protocol HTTP-TIMEOUT phases).
-                  connect-limit nil
-                  read-limit nil
-                  last-activity (get-internal-real-time))
+          (with-send-state (st)
+            (setf pool-key* (loop-pool-key (concatenate 'string (route-pool-key route) (first tls-opts))
+                                           event-loop))
             (multiple-value-setq (connect-limit read-limit)
               (%phase-timeouts request client))
             (labels
@@ -828,19 +740,22 @@ reader never waits on a request that no longer runs.")
                          reuse-ok-p nil))
                  (stale-pooled-p ()
                    "T when this HTTP/1.1 request went out on a pooled socket, no
-                  response octet came back, and it may be sent again: the
-                  server closed the idle connection (Keep-Alive timeout)
-                  before it read the request. Only idempotent methods with a
-                  replayable body (RFC 9110 §9.2.2), and only once."
+  response octet came back, and it may be sent again: the
+  server closed the idle connection (Keep-Alive timeout)
+  before it read the request. Only idempotent methods with a
+  replayable body (RFC 9110 §9.2.2), and only once. A client
+  made with :RETRY-STALE-NON-IDEMPOTENT T replays any method,
+  once it was written whole (#77)."
                    (and from-pool-p
                         (not stale-retried-p)
                         (null h2-mux)
                         (zerop response-octets-seen)
                         (not stream-body-p)
                         (or replay-octets req-octets)
-                        (member (string-upcase (string method))
-                                '("GET" "HEAD" "OPTIONS" "TRACE" "PUT" "DELETE")
-                                :test #'string=)))
+                        (or (member (string-upcase (string method))
+                                    '("GET" "HEAD" "OPTIONS" "TRACE" "PUT" "DELETE")
+                                    :test #'string=)
+                            (and retry-any-method-p (eq phase :read)))))
                  (retry-on-fresh-connection ()
                    "Drop the stale pooled socket and send the request again on a
                   new connection. The request timer keeps running."

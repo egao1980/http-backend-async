@@ -48,6 +48,9 @@
            (setf vars (append vars (second f))
                  body (last (cdddr f))))
           (symbol-macrolet (return (values vars f)))
+          ;; #180: the slots' SYMBOL-MACROLET comes from WITH-SEND-STATE
+          (http-backend-async::with-send-state
+              (return (values vars (macroexpand-1 f))))
           (t (return (values vars nil))))))))
 
 (deftest send-async-closure-budget

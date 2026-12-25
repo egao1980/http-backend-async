@@ -61,6 +61,7 @@
     http-protocol:*max-content-codings*
     *async-body-queue-limit*
     *strict-tls-eof*
+    *retry-stale-non-idempotent*
     *pool-idle-limit*
     *probe-idle-sockets*
     *h2-max-streams-per-connection*
@@ -350,21 +351,56 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
 ;;; One blocking attempt on a group
 ;;; ---------------------------------------------------------------------------
 
+(defstruct (await-cell (:constructor %make-await ())
+                       (:conc-name %await-)
+                       (:copier nil))
+  "A one-shot result: one thread delivers a value or an error, once; another
+   waits for it (#186)."
+  (lock (stack-concurrency:make-lock :name "await-cell"))
+  (cv (stack-concurrency:make-condition-variable :name "await-cell"))
+  (done-p nil)
+  value
+  error)
+
+(defun %await-deliver (cell value error)
+  "Give CELL its VALUE or ERROR and wake the waiter. T the first time; NIL
+   when CELL already has one (the later delivery is dropped)."
+  (stack-concurrency:with-lock ((%await-lock cell))
+    (unless (%await-done-p cell)
+      (setf (%await-value cell) value
+            (%await-error cell) error
+            (%await-done-p cell) t)
+      (stack-concurrency:condition-notify (%await-cv cell))
+      t)))
+
+(defun %await-wait (cell &key alive-p)
+  "Block until CELL is delivered => its value and its error. ALIVE-P, when
+   given, is called about once a second while waiting: NIL means the thread
+   that would deliver has died, and CELL fails with IO-LOOP-ERROR."
+  (stack-concurrency:with-lock ((%await-lock cell))
+    (loop until (%await-done-p cell)
+          do (stack-concurrency:condition-wait (%await-cv cell) (%await-lock cell)
+                                               :timeout (and alive-p 1))
+             (unless (or (%await-done-p cell) (null alive-p) (funcall alive-p))
+               (setf (%await-error cell) (make-condition 'io-loop-error)
+                     (%await-done-p cell) t)))
+    (values (%await-value cell) (%await-error cell))))
+
 (defstruct (io-call (:constructor %make-io-call))
-  (lock (stack-concurrency:make-lock :name "io-call"))
-  (cv (stack-concurrency:make-condition-variable :name "io-call"))
+  (cell (%make-await))                  ; the caller's result
   group
   worker
   host
   (slot-p nil)                          ; holds an in-flight slot
   (counted-p nil)                       ; counted in its worker's load
-  (done nil)
-  result
-  err
   handle
   timer
   feed                                  ; live body still streaming
   (abandoned nil))
+
+(declaim (inline io-call-done))
+(defun io-call-done (call)
+  (%await-done-p (io-call-cell call)))
 
 (defun %group-take-worker (group &optional call)
   "A running worker of GROUP for CALL (an IO-CALL, counted on the worker
@@ -388,13 +424,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
 
 (defun %call-finish (call &key result err)
   "Deliver RESULT or ERR to the waiting caller, once."
-  (stack-concurrency:with-lock ((io-call-lock call))
-    (unless (io-call-done call)
-      (setf (io-call-result call) result
-            (io-call-err call) err
-            (io-call-done call) t)
-      (stack-concurrency:condition-notify (io-call-cv call))
-      t)))
+  (%await-deliver (io-call-cell call) result err))
 
 (defun %call-release (call)
   "CALL no longer holds the loop: free its slot, stop tracking it. Idempotent,
@@ -522,11 +552,13 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                                        (declare (ignore e))
                                        (%call-release call))))
                  (%worker-submit worker #'start :call call :pool pool))
-               (%wait-call call worker)
-               (when (io-call-err call)
-                 (error (io-call-err call)))
-               (setf returned t)
-               (io-call-result call))
+               (multiple-value-bind (result err)
+                   (%await-wait (io-call-cell call)
+                                :alive-p (lambda () (%worker-alive-p worker)))
+                 (when err
+                   (error err))
+                 (setf returned t)
+                 result))
           (unless returned
             ;; Unwound before the request ended (an interrupt, a throw), or
             ;; it failed: stop it on the loop.
@@ -534,15 +566,6 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
             (unless (io-call-done call)
               (%worker-post worker (lambda () (%call-stop-on-loop call backend)))
               (%call-release call))))))))
-
-(defun %wait-call (call worker)
-  "Wait for CALL to finish. A dead I/O thread fails it."
-  (stack-concurrency:with-lock ((io-call-lock call))
-    (loop until (io-call-done call)
-          do (stack-concurrency:condition-wait (io-call-cv call) (io-call-lock call) :timeout 1)
-             (unless (or (io-call-done call) (%worker-alive-p worker))
-               (setf (io-call-err call) (make-condition 'io-loop-error)
-                     (io-call-done call) t)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Which group a client uses

@@ -223,6 +223,37 @@
               (ok (= 1 *fixture-request-count*))
               (pool-clear pool))))))))
 
+(deftest stale-pooled-post-is-replayed-when-the-client-opts-in
+  "#77: a client made with :RETRY-STALE-NON-IDEMPOTENT T sends a POST that
+   read EOF before any response octet on a reused socket once more, on a new
+   connection; *RETRY-STALE-NON-IDEMPOTENT* is the default."
+  (dolist (how '(:client :special))
+    (%without-probe
+      (let ((http-protocol:*default-connection-pool* nil)
+            (*retry-stale-non-idempotent* (eq how :special)))
+        (let ((*http-fixture-handler* (%lmstudio-models-handler 5))
+              (*http-fixture-keep-alive* :close-after-response))
+          (with-fixture (fixture http-fixture)
+            (declare (ignore fixture))
+            (with-async-test (eb el hb)
+              (let* ((pool (make-lru-connection-pool :max-size 4))
+                     (client (if (eq how :client)
+                                 (make-http-client hb :pool pool :retry-stale-non-idempotent t)
+                                 (make-http-client hb :pool pool))))
+                (ok (= 200 (response-status
+                            (await (get-async (fixture-url "/v1/models") :client client)
+                                   :timeout 5.0))))
+                (let ((res (handler-case
+                               (await (post-async (fixture-url "/v1/chat") :client client
+                                                                           :content "{}")
+                                      :timeout 5.0)
+                             (http-error (e) e))))
+                  (ok (and (typep res 'http-response) (= 200 (response-status res)))
+                      (format nil "~S: POST → ~A" how res)))
+                (ok (= 2 *fixture-accept-count*) (format nil "~S: a new connection" how))
+                (ok (= 2 *fixture-request-count*) (format nil "~S: the POST was served once" how))
+                (pool-clear pool)))))))))
+
 ;;; #75 end to end, probe off: a TLS socket is never probed before reuse.
 
 (defun %no-keep-alive-header-handler (method path headers body)

@@ -155,15 +155,17 @@
         do (sleep 0.02)
         finally (return v)))
 
-(defmacro with-ws-connection ((conn received &key (mode :echo) (auto-credit t)) &body body)
+(defmacro with-ws-connection ((conn received &key (mode :echo) (auto-credit t) client-args)
+                              &body body)
   "Connect to a fresh WebSocket origin; RECEIVED is a cons box holding the
-   client's received messages (newest first)."
+   client's received messages (newest first). CLIENT-ARGS go to MAKE-WS-CLIENT."
   `(if (not (member :http/2 (backend-ws-transports (make-async-backend))))
        (skip "http2/fast-websocket unavailable")
        (call-with-ws-origin
         (lambda (url)
           (with-no-bound-loop (hb)
-            (let* ((client (make-ws-client hb :transport :http/2 :verify nil))
+            (let* ((client (apply #'make-ws-client hb :transport :http/2 :verify nil
+                                  (list ,@client-args)))
                    (,conn (ws-protocol:connect hb client url :transport :http/2))
                    (,received (list '())))
               (ws-protocol:on-event ,conn :message
@@ -239,6 +241,35 @@
       (ok (eql 1001 (first (ws-fix-close *ws-fix*)))
           (format nil "echoed code ~S" (ws-fix-close *ws-fix*))))))
 
+(deftest ws-send-after-close-signals-connection-closed
+  "#121: SEND-TEXT, SEND-BINARY and PING on a closed connection signal
+   WS-CONNECTION-CLOSED with its operation; CONTINUE drops the message."
+  (with-ws-connection (conn received)
+    (%ws-fix-write (%ws-fix-frame "bye" :close :code 1000))
+    (ok (%wait-for (lambda () (eq :closed (ws-protocol:ready-state conn))))
+        "a peer Close sets ready-state to :closed")
+    (dolist (op '(ws-protocol:send-text ws-protocol:send-binary ws-protocol:ping))
+      (let ((c (handler-case
+                   (progn
+                     (if (eq op 'ws-protocol:send-binary)
+                         (ws-protocol:send-binary
+                          conn (make-array 1 :element-type '(unsigned-byte 8)
+                                             :initial-element 1))
+                         (funcall op conn "x"))
+                     nil)
+                 (ws-protocol:ws-connection-closed (c) c))))
+        (ok (typep c 'ws-protocol:ws-connection-closed)
+            (format nil "~S signals ws-connection-closed" op))
+        (ok (and c (eq conn (ws-protocol:ws-connection-closed-connection c)))
+            (format nil "~S: the condition names the connection" op))
+        (ok (and c (eq op (ws-protocol:ws-connection-closed-operation c)))
+            (format nil "~S: the condition names the operation" op))))
+    (ok (null (handler-bind ((ws-protocol:ws-connection-closed
+                               (lambda (c) (declare (ignore c))
+                                 (invoke-restart 'continue))))
+                (ws-protocol:send-text conn "dropped")))
+        "CONTINUE drops the message and SEND-TEXT returns NIL")))
+
 (deftest ws-peer-close-at-zero-window
   "A blocked Close echo must either flush on credit or time out (#175)."
   (dolist (credit '(t nil))
@@ -292,3 +323,32 @@
              (ok (eql 1009 (first (ws-fix-close *ws-fix*)))
                  (format nil "code ~S" (ws-fix-close *ws-fix*)))))
       (setf *ws-max-message-octets* old))))
+
+(deftest ws-client-max-message-octets-closes-with-1009
+  "#157: a client made with :MAX-MESSAGE-OCTETS 1024 answers a 2 KiB message
+   with Close 1009; the backend default stays as it was."
+  (let ((default *ws-max-message-octets*))
+    (with-ws-connection (conn received :client-args (:max-message-octets 1024))
+      (let ((errors '()))
+        (ws-protocol:on-event conn :error (lambda (e) (push e errors)))
+        (%ws-fix-write (%ws-fix-frame (%octet-pattern 2048 3) :binary))
+        (ok (%wait-for (lambda () (eq :closed (ws-protocol:ready-state conn))))
+            (format nil "ready-state ~S" (ws-protocol:ready-state conn)))
+        (ok (null (car received)) "the message was not delivered")
+        (ok errors ":error fired")
+        (ok (%wait-for (lambda () (ws-fix-close *ws-fix*))) "the server got a Close")
+        (ok (eql 1009 (first (ws-fix-close *ws-fix*)))
+            (format nil "code ~S" (ws-fix-close *ws-fix*)))))
+    (ok (eql default *ws-max-message-octets*) "the special is untouched")))
+
+(deftest ws-client-close-timeout-drops-a-silent-peer
+  "#157: with :CLOSE-TIMEOUT 0.2 a peer that never answers Close is dropped
+   in well under the 5 s default."
+  (with-ws-connection (conn received :client-args (:close-timeout 0.2))
+    (let ((start (get-internal-real-time)))
+      (ws-protocol:close-connection conn)
+      (ok (%wait-for (lambda () (ws-fix-close *ws-fix*))) "the server got our Close")
+      (ok (%wait-for (lambda () (eq :closed (ws-protocol:ready-state conn))) 3)
+          (format nil "ready-state ~S" (ws-protocol:ready-state conn)))
+      (let ((s (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
+        (ok (< s 2) (format nil "closed after ~,2F s" s))))))

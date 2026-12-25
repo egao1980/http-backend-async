@@ -5,11 +5,24 @@
 ;;; steps run in child Lisps: tests/fixtures/image-dump-save.lisp and
 ;;; image-dump-restore.lisp.
 
+(defun %bare-readable-p (form)
+  "True when a bare child Lisp can READ FORM back: conses of CL and keyword
+   symbols, strings, numbers and pathnames only (#188)."
+  (typecase form
+    (cons (and (%bare-readable-p (car form)) (%bare-readable-p (cdr form))))
+    (symbol (member (symbol-package form)
+                    (list (find-package :keyword) (find-package :common-lisp))))
+    ((or string number pathname) t)
+    (t nil)))
+
 (defun %child-asdf-config ()
   "This image's ASDF configuration for a child Lisp: what it initialized its
    source registry and output translations with (NIL: the defaults, which
-   the child reads from the same environment)."
-  (list asdf:*source-registry-parameter* asdf:*output-translations-parameter*))
+   the child reads from the same environment). A part the child cannot read,
+   such as cl-repo's (:FUNCTION CL-REPO-FASL-KEY:TRANSLATE-OUTPUT), goes as
+   NIL (#188)."
+  (mapcar (lambda (p) (and (%bare-readable-p p) p))
+          (list asdf:*source-registry-parameter* asdf:*output-translations-parameter*)))
 
 (defun %child-lisp-command (script &optional image)
   "Command loading SCRIPT in a batch child: this Lisp, or the saved executable
