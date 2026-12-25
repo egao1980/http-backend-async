@@ -48,8 +48,7 @@
                                            el (lambda () t))
                                           :timeout 5.0)))))))
     (setf cl-sleep (%timed 5 (lambda () (sleep 0.001))))
-    (let ((report (format nil "median ms: blocking ~,2F, async ~,2F, sleep* 0 ~,2F, ~
-                               defer ~,2F, (sleep 0.001) ~,2F; blocking ~{~,1F~^ ~}"
+    (let ((report (format nil "median ms: blocking ~,2F, async ~,2F, sleep* 0 ~,2F, defer ~,2F, (sleep 0.001) ~,2F; blocking ~{~,1F~^ ~}"
                           (%median blocking) (%median async) (%median sleep0)
                           (%median defer) (%median cl-sleep) blocking)))
       (ok (< (%median blocking) 10) report)
