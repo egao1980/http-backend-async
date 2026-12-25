@@ -862,34 +862,35 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
       (%async-ws-fire conn :error e)
       (%async-ws-teardown conn :reason (princ-to-string e)))))
 
-(defun %async-ws-send-frame (connection octets &key (type :text))
-  (when (or (async-ws-closed-p connection)
-            (and (not (eq type :close)) (async-ws-close-sent-p connection)))
-    (error 'ws-protocol:ws-connection-error :message "WebSocket is closed"))
-  (ensure-fast-websocket)
-  ;; On the loop thread: the frame is queued behind what is pending, never
-  ;; over it (#152).
-  (%async-ws-schedule
-   connection
-   (lambda ()
-     (unless (or (async-ws-closed-p connection)
-                 (async-ws-close-sent-p connection))
-       (handler-case
-           (progn
-             (%async-ws-queue-frame connection octets type)
-             (%async-ws-service-out connection))
-         (error (e)
-           (%async-ws-fire connection :error e)
-           (%async-ws-teardown connection :reason (princ-to-string e))))))))
+(defun %async-ws-send-frame (connection octets operation &key (type :text))
+  "Queue one data or ping frame. A closing or closed CONNECTION signals
+   WS-CONNECTION-CLOSED for OPERATION; its CONTINUE restart drops the frame
+   and returns NIL (#121)."
+  (when (ws-protocol:ensure-connection-open connection operation)
+    (ensure-fast-websocket)
+    ;; On the loop thread: the frame is queued behind what is pending, never
+    ;; over it (#152).
+    (%async-ws-schedule
+     connection
+     (lambda ()
+       (unless (or (async-ws-closed-p connection)
+                   (async-ws-close-sent-p connection))
+         (handler-case
+             (progn
+               (%async-ws-queue-frame connection octets type)
+               (%async-ws-service-out connection))
+           (error (e)
+             (%async-ws-fire connection :error e)
+             (%async-ws-teardown connection :reason (princ-to-string e)))))))))
 
 (defmethod send-text ((connection async-ws-connection) text &key)
-  (%async-ws-send-frame connection text :type :text))
+  (%async-ws-send-frame connection text 'send-text :type :text))
 
 (defmethod send-binary ((connection async-ws-connection) octets &key)
-  (%async-ws-send-frame connection octets :type :binary))
+  (%async-ws-send-frame connection octets 'send-binary :type :binary))
 
 (defmethod ping ((connection async-ws-connection) &optional payload &key)
-  (%async-ws-send-frame connection (or payload #()) :type :ping))
+  (%async-ws-send-frame connection (or payload #()) 'ping :type :ping))
 
 (defmethod close-connection ((connection async-ws-connection) &key code reason)
   "Start the closing handshake: send Close CODE (default 1000) and REASON;
