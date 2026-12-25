@@ -75,11 +75,12 @@
 (defvar *ws-max-message-octets* (* 64 1024 1024)
   "The most octets one WebSocket message may take, its fragments together
    (#153). Past it the client sends Close 1009 (message too big), fires
-   :ERROR and closes. NIL: fast-websocket's own frame limit only. Read when
-   the connection opens.")
+   :ERROR and closes. NIL: fast-websocket's own frame limit only. The default
+   for a client made without :MAX-MESSAGE-OCTETS (#157), read at connect.")
 
 (defvar *ws-close-timeout* 5
-  "Seconds allowed for the closing handshake, including a blocked Close reply.")
+  "Seconds allowed for the closing handshake, including a blocked Close reply.
+   The default for a client made without :CLOSE-TIMEOUT (#157), read at connect.")
 
 (defclass async-ws-connection (ws-protocol:ws-connection)
   ((event-backend :initarg :event-backend :reader async-ws-event-backend)
@@ -111,7 +112,11 @@
                         :documentation "Tear down once the output is written.")
    (close-fired-p :initform nil :accessor async-ws-close-fired-p)
    (close-timer :initform nil :accessor async-ws-close-timer)
-   (max-message-octets :initform nil :accessor async-ws-max-message-octets)
+   (max-message-octets :initarg :max-message-octets :initform nil
+                       :accessor async-ws-max-message-octets
+                       :documentation "The client's :MAX-MESSAGE-OCTETS, else *WS-MAX-MESSAGE-OCTETS* at connect.")
+   (close-timeout :initarg :close-timeout :initform 5 :accessor async-ws-close-timeout
+                  :documentation "The client's :CLOSE-TIMEOUT, else *WS-CLOSE-TIMEOUT* at connect.")
    (message-octets :initform 0 :accessor async-ws-message-octets
                    :documentation "Octets fed to the parser since the last whole message.")
    (in-buf :initform (make-array 0 :element-type '(unsigned-byte 8)
@@ -194,11 +199,11 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
     (setf (async-ws-close-fired-p conn) t)
     (%async-ws-fire conn :close :code code :reason reason)))
 
-(defun %async-ws-send-close (conn code reason &optional (timeout *ws-close-timeout*))
+(defun %async-ws-send-close (conn code reason &optional (timeout (async-ws-close-timeout conn)))
   "Queue one Close and bound the handshake even when DATA has no credit."
   (unless (async-ws-close-sent-p conn)
     (setf (async-ws-close-sent-p conn) t
-          (ws-protocol:%connection-ready-state conn) :closing)
+          (ws-protocol:ready-state conn) :closing)
     (%async-ws-queue-frame conn (or reason "") :close :code code)
     ;; Peer replies and protocol errors can also wait forever for WINDOW_UPDATE.
     (setf (async-ws-close-timer conn)
@@ -214,7 +219,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
    ours went first) and close the socket once that is written (RFC 6455 §5.5.1)."
   (unless (async-ws-close-received-p conn)
     (setf (async-ws-close-received-p conn) t
-          (ws-protocol:%connection-ready-state conn) :closing)
+          (ws-protocol:ready-state conn) :closing)
     (%async-ws-fire-close conn code (and reason (plusp (length reason)) reason))
     (%async-ws-send-close conn (and code (/= code 1005) (/= code 1006) code) nil)
     (setf (async-ws-close-after-flush-p conn) t)))
@@ -237,7 +242,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
   (let* ((make-ws (symbol-function (%fw-sym "MAKE-WS")))
          (make-parser (symbol-function (%fw-sym "MAKE-PARSER")))
          (ws (funcall make-ws))
-         (max (setf (async-ws-max-message-octets conn) *ws-max-message-octets*)))
+         (max (async-ws-max-message-octets conn)))
     (setf (async-ws-parser conn)
           (apply make-parser ws
                  :require-masking nil
@@ -293,7 +298,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
   (setf (async-ws-socket conn) nil
         (async-ws-pending conn) nil
         (async-ws-closed-p conn) t
-        (ws-protocol:%connection-ready-state conn) :closed)
+        (ws-protocol:ready-state conn) :closed)
   (%async-ws-fire-close conn code reason)
   (when (and stop-loop (async-ws-owns-loop-p conn))
     (ignore-errors
@@ -505,7 +510,12 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                                                 value
                                                 (princ-to-string value))))
                  :auth (ws-client-auth client)))
-               (protocols (ws-client-protocols client)))
+               (protocols (ws-client-protocols client))
+               ;; NIL in the client: the backend default, read here on the caller's thread (#157)
+               (close-timeout (or (ws-protocol:ws-client-close-timeout client)
+                                  *ws-close-timeout*))
+               (max-message-octets (or (ws-protocol:ws-client-max-message-octets client)
+                                       *ws-max-message-octets*)))
           ;; CR/LF in a handshake header or subprotocol (#151): refused before dialling.
           (handler-case
               (%check-request-head :connect (%request-target uri)
@@ -592,7 +602,9 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                                         :fd fd
                                         :h2-pump h2-pump
                                         :h2-session h2-session
-                                        :h2-stream h2-stream))
+                                        :h2-stream h2-stream
+                                        :max-message-octets max-message-octets
+                                        :close-timeout close-timeout))
                    (setf (async-ws-io-handle conn) io-handle
                          (async-ws-io-dir conn) io-dir
                          (async-ws-phase conn) :ws-open
@@ -898,8 +910,8 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
    *WS-CLOSE-TIMEOUT* s (#153)."
   (unless (or (async-ws-closed-p connection)
               (async-ws-close-sent-p connection))
-    (setf (ws-protocol:%connection-ready-state connection) :closing)
-    (let ((timeout *ws-close-timeout*))
+    (setf (ws-protocol:ready-state connection) :closing)
+    (let ((timeout (async-ws-close-timeout connection)))
       (%async-ws-schedule
        connection
        (lambda ()

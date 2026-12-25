@@ -5,7 +5,7 @@
   :license "MIT"
   :depends-on ((:version "http-protocol" "0.10.0")
                (:version "event-protocol" "0.7.3")
-               (:version "ws-protocol" "0.7.0")
+               (:version "ws-protocol" "0.8.0")
                (:version "http-encoding-chipz" "0.1.2")
                "quri"
                "fast-http"
