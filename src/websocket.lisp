@@ -512,11 +512,11 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                (protocols (ws-client-protocols client)))
           ;; CR/LF in a handshake header or subprotocol (#151): refused before dialling.
           (handler-case
-              (%check-request-head :connect (%request-target uri)
-                                   (append client-headers
-                                           (mapcar (lambda (p) (cons "sec-websocket-protocol" p))
-                                                   protocols))
-                                   :pseudo-headers-p t)
+              (check-request-head :connect (%request-target uri)
+                                  (append client-headers
+                                          (mapcar (lambda (p) (cons "sec-websocket-protocol" p))
+                                                  protocols))
+                                  :pseudo-headers-p t)
             (http-protocol-error (e)
               (if error-callback (funcall error-callback e) (error e))
               (return-from connect-async nil)))

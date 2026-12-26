@@ -170,6 +170,21 @@
                                                         :url (%mt-url origin "/ok")))
                      'http-client-closed-error))))))
 
+;;; #192: the protocol's CLOSE-HTTP-CLIENT, and so HTTP:WITH-CLIENT.
+(deftest close-http-client-closes-its-own-io-loop
+  (with-no-bound-loop (hb)
+    (with-fixture (origin mt-origin)
+      (flet ((request () (make-http-request :method :get :url (%mt-url origin "/ok"))))
+        (let ((client (make-http-client hb :io-loop :own)))
+          (ok (= 200 (response-status (send hb client (request)))))
+          (ok (eq client (close-http-client client)))
+          (ok (signals (send hb client (request)) 'http-client-closed-error))
+          (ok (eq client (close-http-client client)) "twice"))
+        (let ((shared (make-http-client hb)))
+          (close-http-client shared)
+          (ok (= 200 (response-status (send hb shared (request))))
+              "a client on the shared group closes nothing"))))))
+
 (deftest burst-is-paced-by-the-in-flight-limit
   "60 threads at once: at most *MAX-IN-FLIGHT-PER-HOST* requests reach the
    origin together; every one succeeds."

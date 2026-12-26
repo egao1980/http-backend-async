@@ -679,6 +679,9 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
     (close-io-group g))
   client)
 
+(defmethod backend-close-client ((backend async-backend) client)
+  (close-async-client client))
+
 (defun shutdown-io-groups ()
   "Close every I/O group, shared and owned. Runs at process exit and before
    the image is saved; the next blocking request starts a new shared group."

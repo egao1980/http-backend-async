@@ -421,7 +421,7 @@
    RFC 9113 §3.4 — may be called immediately after the client preface (no need
    to wait for peer SETTINGS). END-STREAM NIL keeps the stream open for later
    H2-WRITE-DATA (streaming / duplex uploads)."
-  (%check-request-head method (%request-target uri) headers :pseudo-headers-p t)
+  (check-request-head method (%request-target uri) headers :pseudo-headers-p t)
   (let* ((connection (async-h2-session-connection session))
          (fields (%http2-headers-for-lib
                   (make-http2-request-headers method uri

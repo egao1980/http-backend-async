@@ -62,7 +62,9 @@
       (emit-line (format nil "CONNECT ~A HTTP/1.1" authority))
       (emit-line (format nil "Host: ~A" authority))
       (when proxy-authorization
-        (%check-header-value "Proxy-Authorization" proxy-authorization)
+        (unless (valid-header-value-p proxy-authorization)
+          (error 'http-protocol-error
+                 :message "header Proxy-Authorization: the value holds CR, LF or NUL"))
         (emit-line (format nil "Proxy-Authorization: ~A" (reveal proxy-authorization))))
       (emit crlf)
       (coerce out '(simple-array (unsigned-byte 8) (*))))))
@@ -102,64 +104,6 @@
                                                :junk-allowed t))))
                    (and code (<= 200 code 299))))))))))
 
-;;; Request head checks (#151): a CR or LF that reaches the wire in the request
-;;; line or a header line ends it and lets the text add headers, or a second
-;;; request on a kept-alive connection.
-
-(defun %tchar-p (char)
-  "RFC 9110 §5.6.2 tchar."
-  (or (char<= #\a char #\z)
-      (char<= #\A char #\Z)
-      (char<= #\0 char #\9)
-      (find char "!#$%&'*+-.^_`|~")))
-
-(defun %header-name-string (name)
-  (if (stringp name) name (princ-to-string name)))
-
-(defun %check-token (what string)
-  (when (or (zerop (length string)) (notevery #'%tchar-p string))
-    (error 'http-protocol-error
-           :message (format nil "~A is not an HTTP token: ~S" what string)))
-  string)
-
-(defun %check-header-value (name value)
-  "Refuse a header VALUE with CR, LF or NUL. The message names the header,
-   not the value (it may be a secret)."
-  (let ((v (reveal value)))
-    (when (find-if (lambda (c) (member c '(#\Return #\Newline #\Nul)))
-                   (if (stringp v) v (princ-to-string v)))
-      (error 'http-protocol-error
-             :message (format nil "header ~A: the value holds CR, LF or NUL" name)))
-    value))
-
-(defun %check-request-target (target)
-  (when (find-if (lambda (c)
-                   (let ((code (char-code c)))
-                     (or (<= code 32) (= code 127))))
-                 target)
-    (error 'http-protocol-error
-           :message (format nil "request target holds a space or control character: ~S"
-                            target)))
-  target)
-
-(defun %check-request-head (method target headers &key pseudo-headers-p)
-  "Signal HTTP-PROTOCOL-ERROR, before any octet is written, unless METHOD
-   and each header name are tokens, no header value holds CR, LF or NUL and
-   TARGET (string) has no space or control character. PSEUDO-HEADERS-P
-   (HTTP/2): names that are keywords or start with a colon are not checked
-   as tokens."
-  (%check-token "method" (%method-string method))
-  (%check-request-target target)
-  (dolist (h headers)
-    (let ((name (car h)))
-      (unless (and pseudo-headers-p
-                   (or (keywordp name)
-                       (let ((s (%header-name-string name)))
-                         (and (plusp (length s)) (char= #\: (char s 0))))))
-        (%check-token "header name" (%header-name-string name)))
-      (%check-header-value (%header-name-string name) (cdr h))))
-  t)
-
 (defun %emit-request-lines (method uri headers &key content-length chunked-p
                                                  absolute-p
                                                  (keep-alive t))
@@ -168,7 +112,7 @@
          (out (make-array 256 :element-type '(unsigned-byte 8)
                               :adjustable t :fill-pointer 0))
          (crlf (encoding-protocol:encode-to-octets (format nil "~C~C" #\Return #\Newline) :encoding :utf-8)))
-    (%check-request-head method target headers)
+    (check-request-head method target headers)
     (labels ((emit (octets)
                (loop for b across octets do (vector-push-extend b out)))
              (emit-line (string)

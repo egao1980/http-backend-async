@@ -336,6 +336,7 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   connection reused); concurrent callers spread over the workers.
 - Which group: a client made with `:io-loop :own` owns one, made lazily
   (the thread starts with its first request) and stopped by
+  `http:close-http-client` / `http:with-client` (0.9.0, #192) or
   `close-async-client`. Every other client (the default `:shared`, and the
   client `http:request` makes per call) uses the process-wide group of the
   event backend class `*event-backend-maker*` returns. `shutdown-io-groups`
