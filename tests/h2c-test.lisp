@@ -133,6 +133,21 @@
         (%relay origin client)
         (%join-or-destroy up)))))
 
+(defun %cold-outcomes (loop client url count)
+  "Send COUNT requests to URL at once. → what each ended with: a response or an
+error. AWAIT-TIMEOUT when one of them never ends."
+  (let ((outcomes '()))
+    (multiple-value-bind (all-ended resolve) (event-protocol/promises:make-promise :loop loop)
+      (loop repeat count
+            do (event-protocol/promises:on-settled
+                (get-async url :client client :accept-encoding nil)
+                (lambda (state result)
+                  (push (if (eq state :resolved) (first result) result) outcomes)
+                  (when (= count (length outcomes))
+                    (funcall resolve t)))))
+      (await all-ended :timeout 20.0))
+    outcomes))
+
 (deffixture socks5-proxy ()
   "A SOCKS5 proxy for one tunnel; yields its URL."
   (let* ((server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t
@@ -170,3 +185,47 @@
           ":auto on http:// stays HTTP/1.1")
       (ok (typep (%outcome (get-async (fixture-url "/ok") :http-version :http/2)) 'http-error)
           "an HTTP/1.1-only origin fails the forced request"))))
+
+(deffixture resetting-origin ()
+  "A listener that takes each connection and closes it with the client's first
+octets unread: the client sees a reset, sometimes an EOF first. Yields its port."
+  (let* ((server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t :backlog 128
+                                                      :element-type '(unsigned-byte 8)))
+         (thread (stack-concurrency:make-thread
+                  (lambda ()
+                    (ignore-errors
+                      (loop
+                        (let ((c (usocket:socket-accept server :element-type '(unsigned-byte 8))))
+                          (ignore-errors (usocket:wait-for-input c :timeout 5 :ready-only t))
+                          (ignore-errors (usocket:socket-close c))))))
+                  :name "resetting-origin")))
+    (yield (usocket:get-local-port server))
+    (ignore-errors (usocket:socket-close server))
+    (%join-or-destroy thread)))
+
+(deftest cold-requests-end-when-connecting-fails
+  "#206: requests sent at once, each on a new connection that fails while it is
+set up. Every one ends with an error; none waits for ever."
+  (with-async-test (eb el hb)
+    (flet ((check (scheme port rounds what)
+             (let ((outcomes
+                     (loop repeat rounds
+                           append (let* ((pool (make-lru-connection-pool :max-size 8))
+                                         (client (make-http-client hb :http-version :http/2
+                                                                      :pool pool)))
+                                    (unwind-protect
+                                         (%cold-outcomes el client
+                                                         (format nil "~A://127.0.0.1:~D/" scheme port)
+                                                         8)
+                                      (drop-loop-connections pool el))))))
+               (ok (and (= (* 8 rounds) (length outcomes))
+                        (every (lambda (outcome) (typep outcome 'http-error)) outcomes))
+                   (format nil "~A, ~A" scheme what)))))
+      (with-fixture (port resetting-origin)
+        (check "http" port 20 "reset")
+        (check "https" port 20 "reset during the handshake"))
+      (let* ((closed (usocket:socket-listen "127.0.0.1" 0))
+             (port (usocket:get-local-port closed)))
+        (usocket:socket-close closed)
+        (check "http" port 2 "refused")
+        (check "https" port 2 "refused")))))
