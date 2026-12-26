@@ -127,6 +127,7 @@
                (:file "response-limits-test")
                (:file "websocket-data-test")
                (:file "cancel-token-test")
+               (:file "h2c-test")
                (:file "image-dump-test")
                (:file "live-test"))
   :perform (test-op (o c)

@@ -72,7 +72,7 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
 
 (defun make-h2-mux (socket &key tls session pump event-backend event-loop pool key)
   (incf *h2-mux-count*)
-  (make-instance 'h2-mux :socket socket :tls tls :https t
+  (make-instance 'h2-mux :socket socket :tls tls :https (and tls t)
                          :session session :pump pump
                          :event-backend event-backend :event-loop event-loop
                          :pool pool :key key))

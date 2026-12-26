@@ -2,16 +2,14 @@
 
 (in-package #:http-backend-async/tests)
 
-(deftest http2-cleartext-forced-signals
-  (testing "forced :http/2 on http:// is not available (no h2c yet)"
-    (with-async-test (eb el backend)
-      (declare (ignore eb el))
-      (let* ((client (make-http-client backend :http-version :http/2))
-             (req (make-http-request :url "http://example.test/"
-                                     :http-version :http/2)))
-        ;; Fail before TCP when cleartext + forced :http/2 (no h2c yet).
-        (ok (signals (send backend client req)
-                     'http-version-not-available))))))
+(deftest http2-cleartext-through-an-http-proxy-signals
+  "An HTTP proxy takes an http:// request in absolute-form: no h2c through it."
+  (with-async-test (eb el backend)
+    (declare (ignore eb el))
+    (let ((client (make-http-client backend :http-version :http/2
+                                            :proxy "http://127.0.0.1:9"))
+          (req (make-http-request :url "http://example.test/")))
+      (ok (signals (send backend client req) 'http-version-not-available)))))
 
 (deftest http2-alpn-helpers
   (ok (equal '("h2" "http/1.1") (alpn-protocols-for-version :auto)))

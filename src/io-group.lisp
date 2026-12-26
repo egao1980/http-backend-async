@@ -460,14 +460,13 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   (%call-release call))
 
 (defun %preload-for-request (client request)
-  "Load what REQUEST may need on first use (http2/client for an https URL
-   that may negotiate h2), so the I/O thread does not."
+  "Load what REQUEST may need on first use (http2/client for a URL that may use
+   h2), so the I/O thread does not."
   (let ((url (http-request-url request)))
     (when (and (stringp url)
-               (>= (length url) 6)
-               (string-equal "https:" url :end2 6)
-               (not (eq (ignore-errors (effective-http-version client request))
-                        :http/1.1)))
+               (request-may-use-h2-pool-p
+                (and (>= (length url) 6) (string-equal "https:" url :end2 6))
+                (ignore-errors (effective-http-version client request))))
       (ensure-http2))))
 
 (defun %send-on-group (group backend client request &key timeout-seconds)

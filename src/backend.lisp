@@ -29,7 +29,8 @@
   t)
 
 (defmethod backend-http-versions ((backend async-backend))
-  "RFC 9112 + RFC 9113 (ALPN h2). Cleartext h2c = not yet."
+  "RFC 9112 + RFC 9113: h2 by ALPN on https://, with prior knowledge (h2c, a
+   forced :HTTP/2) on http://."
   (declare (ignore backend))
   '(:http/1.1 :http/2))
 
@@ -258,7 +259,6 @@ reused when IDLE-TIMEOUT is NIL (the pool's POOL-IDLE-LIMIT), or NIL.")
        (async-h2-conn-session c)
        (async-h2-conn-pump c)
        (async-h2-conn-event-loop c)
-       (async-h2-conn-https-p c)
        (async-h2-conn-socket c)
        (ignore-errors (usocket:socket (async-h2-conn-socket c)))))
 
@@ -278,9 +278,11 @@ reused when IDLE-TIMEOUT is NIL (the pool's POOL-IDLE-LIMIT), or NIL.")
   (concatenate 'string key "|h2"))
 
 (defun request-may-use-h2-pool-p (https version-pref)
-  "HTTPS requests that may negotiate h2. Cleartext h2c is not pooled.
-   Forced :http/1.1 must not be handed an h2 session."
-  (and https (not (eq version-pref :http/1.1))))
+  "HTTPS requests that may negotiate h2, and http:// ones forced to :HTTP/2 (h2c,
+   #190). Forced :http/1.1 must not be handed an h2 session."
+  (if https
+      (not (eq version-pref :http/1.1))
+      (http2-prior-knowledge-p version-pref "http")))
 
 (defun acquire-pooled-connection (pool key event-loop &key https version-pref)
   "Return (values CONNECTION KIND). KIND is :h2, :http/1.1, or NIL.
@@ -303,7 +305,6 @@ reused when IDLE-TIMEOUT is NIL (the pool's POOL-IDLE-LIMIT), or NIL.")
          ;; Full: it re-pools itself when a stream finishes. Dial a new connection.
          (return-from acquire-pooled-connection (values nil nil)))
         ((and (typep h2 'async-pooled-h2-connection)
-              (async-h2-conn-https-p h2)
               (eq (async-h2-conn-event-loop h2) event-loop))
          (return-from acquire-pooled-connection (values h2 :h2)))
         (t
@@ -960,8 +961,7 @@ while the request runs (%WATCH-TOKEN).")
                       (pool-discard pool conn)
                       (do-connect))
                      ((h2-mux-ready-for-stream-p conn)
-                      (setf https t
-                            from-pool-p t)
+                      (setf from-pool-p t)
                       (begin-h2 :mux conn))
                      (t
                       (unless (or (eq (h2-mux-state conn) :dead)
@@ -1042,17 +1042,24 @@ while the request runs (%WATCH-TOKEN).")
                        (setf h2-waited-p t))))
                  (dial-origin ()
                    (handler-case
-                       (multiple-value-bind (usock status)
-                           (tcp-connect-nb (route-host route) (route-port route)
-                                           :addresses (and (eq (route-form route) :direct)
-                                                           (client-connect-addresses
-                                                            (fourth (%ss-tls-opts st))
-                                                            (route-host route)))
-                                           :timeout connect-limit
-                                           :on-async #'on-async-connect)
-                         (setf phase :connecting)
-                         (unless (eq status :async)
-                           (adopt-dialed-socket usock status)))
+                       (progn
+                         (when (and (route-absolute-form-p route)
+                                    (http2-prior-knowledge-p version-pref scheme))
+                           (error 'http-version-not-available
+                                  :requested :http/2
+                                  :negotiated nil
+                                  :message "no cleartext HTTP/2 through an HTTP proxy"))
+                         (multiple-value-bind (usock status)
+                             (tcp-connect-nb (route-host route) (route-port route)
+                                             :addresses (and (eq (route-form route) :direct)
+                                                             (client-connect-addresses
+                                                              (fourth (%ss-tls-opts st))
+                                                              (route-host route)))
+                                             :timeout connect-limit
+                                             :on-async #'on-async-connect)
+                           (setf phase :connecting)
+                           (unless (eq status :async)
+                             (adopt-dialed-socket usock status))))
                      (http-error (e) (fail e))
                      (error (e)
                        (fail (make-condition 'http-connection-error
@@ -1526,11 +1533,11 @@ while the request runs (%WATCH-TOKEN).")
                  (begin-origin-io ()
                    "After TCP (and optional SOCKS), start TLS or HTTP write."
                    (cond
-                     ((and (not https) (eq version-pref :http/2))
-                      (fail (make-condition 'http-version-not-available
-                                            :requested :http/2
-                                            :negotiated nil
-                                            :message "cleartext h2c not implemented")))
+                     ((http2-prior-knowledge-p version-pref scheme)
+                      ;; h2c (RFC 9113 §3.3): the preface goes out at once. The mux takes over
+                      ;; the armed IO handle, so arm it first (a connect may be instant).
+                      (arm-io :write)
+                      (begin-h2))
                      (https
                       (setf tls (if (and (route-tls-p route) tls)
                                     ;; TLS to the origin inside the proxy's TLS tunnel (#53)
@@ -1949,12 +1956,6 @@ while the request runs (%WATCH-TOKEN).")
                            (fail (make-condition
                                   (if (or https tls) 'http-tls-error 'http-connection-error)
                                   :message (princ-to-string e))))))))
-              ;; RFC 9113 h2c prior-knowledge is P2 — fail before TCP.
-              (when (and (not https) (eq version-pref :http/2))
-                (error 'http-version-not-available
-                       :requested :http/2
-                       :negotiated nil
-                       :message "cleartext h2c not implemented"))
               (build-headers-and-body)
               (reset-parser)
               (with-event-backend (event-backend)
@@ -1973,8 +1974,7 @@ while the request runs (%WATCH-TOKEN).")
                   (when (watchdog-tick)
                     (touch)
                     (arm-idle-watchdog (watchdog-tick)))
-                  progn
-                    (when-let ((token (http-request-token request)))
+                  (when-let ((token (http-request-token request)))
                       (%watch-token handle token #'abort-from-token))
                     (defer event-backend event-loop #'start)))
               handle)))))))
