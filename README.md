@@ -371,6 +371,12 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   waiting with `http-client-closed-error` (not retried). If the I/O thread
   dies, its requests fail with `io-loop-error` at once and the next request
   starts a new thread.
+- Cancel token (0.9.0, #191): `(make-http-request … :token token)` with an
+  `event-protocol` cancel token. Canceling it, from any thread, or its
+  deadline aborts the request in any phase: the connection closes (an HTTP/2
+  stream is reset, its connection stays) and the request, or the streamed
+  body's reader, gets the token's reason (`event-canceled`,
+  `event-timeout`). A canceled token fails a request before it connects.
 - A caller that bound `event-protocol:*event-backend*` and `*event-loop*`
   keeps the old behaviour: `send` runs that loop on its own thread, and
   `send-async` uses the bound loop. A blocking `send` from a callback on the

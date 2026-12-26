@@ -338,12 +338,38 @@ instead of closing the shared connection.")
               :documentation "The streamed response body (ASYNC-BODY-INPUT-STREAM)
 once headers are delivered with :WANT-STREAM T. CANCEL-REQUEST ends it, so a
 reader never waits on a request that no longer runs.")
+   (token-watch :initform nil :accessor async-request-token-watch
+                :documentation "(cancel-token . registration) of the request's token
+while the request runs (%WATCH-TOKEN).")
    (event-backend :initarg :event-backend :reader async-request-event-backend)
    (event-loop :initarg :event-loop :reader async-request-event-loop)))
+
+;;; A request's cancel token (#191). The token's own callback list takes no lock:
+;;; requests on several I/O threads can share a token, so this backend changes it
+;;; under one lock.
+(defvar *token-watch-guard*
+  (stack-concurrency:make-lock :name "http-backend-async cancel tokens"))
+
+(defun %watch-token (handle token abort)
+  "Call ABORT with the reason once TOKEN is canceled, on the canceling thread,
+   until %UNWATCH-TOKEN."
+  (setf (async-request-token-watch handle)
+        (cons token (stack-concurrency:with-lock (*token-watch-guard*)
+                      (event-protocol:on-cancel
+                       token (lambda (reason) (ignore-errors (funcall abort reason))))))))
+
+(defun %unwatch-token (handle)
+  "The request ended: its token no longer aborts it. Idempotent."
+  (when-let ((watch (shiftf (async-request-token-watch handle) nil)))
+    (stack-concurrency:with-lock (*token-watch-guard*)
+      (event-protocol:remove-on-cancel (car watch) (cdr watch)))))
+
+(defmethod backend-supports-cancel-token-p ((backend async-backend)) t)
 
 (defmethod cancel-request ((backend async-backend) (handle async-request-handle))
   (unless (async-request-canceled-p handle)
     (setf (async-request-canceled-p handle) t)
+    (%unwatch-token handle)
     (when-let ((hook (async-request-cancel-hook handle)))
       (setf (async-request-cancel-hook handle) nil)
       (ignore-errors (funcall hook)))
@@ -846,6 +872,7 @@ reader never waits on a request that no longer runs.")
                    "Stop IO/timer; pool or close after full response / stream EOF."
                    (unless (async-request-canceled-p handle)
                      (setf (async-request-canceled-p handle) t)
+                     (%unwatch-token handle)
                      (release-or-close :force-close force-close)))
                  (will-follow-redirect-p (status headers*)
                    (let ((location (gethash "location" headers*)))
@@ -973,6 +1000,16 @@ reader never waits on a request that no longer runs.")
                                                (if (car cell)
                                                    (funcall (car cell) status code)
                                                    (on-io status code))))))))))
+                 (abort-from-token (reason)
+                   "The request's token was canceled, on any thread: fail on the loop's next
+  turn, never inside a callback of this request that canceled it."
+                   (call-on-loop (lambda () (fail reason))))
+                 (start ()
+                   "Dial, unless the token was canceled before this turn (#191)."
+                   (let ((token (http-request-token request)))
+                     (if (and token (event-protocol:cancel-token-canceled-p token))
+                         (fail (event-protocol:cancel-token-reason token))
+                         (do-connect))))
                  (do-connect ()
                    (multiple-value-bind (conn kind)
                        (acquire-pooled-connection
@@ -1936,5 +1973,8 @@ reader never waits on a request that no longer runs.")
                   (when (watchdog-tick)
                     (touch)
                     (arm-idle-watchdog (watchdog-tick)))
-                  (defer event-backend event-loop #'do-connect)))
+                  progn
+                    (when-let ((token (http-request-token request)))
+                      (%watch-token handle token #'abort-from-token))
+                    (defer event-backend event-loop #'start)))
               handle)))))))

@@ -320,13 +320,15 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                 (or (quri:uri-port uri) ""))
         "")))
 
-(defun %acquire-slot (group host)
+(defun %acquire-slot (group host &optional token)
   "Wait for an in-flight slot of GROUP for HOST. Never fails for the limit;
-   HTTP-CLIENT-CLOSED-ERROR once GROUP is closed."
+   HTTP-CLIENT-CLOSED-ERROR once GROUP is closed, the reason of TOKEN (a cancel
+   token or NIL) within a second of its cancel."
   (let ((lock (io-group-lock group))
         (per-host (io-group-per-host group)))
     (stack-concurrency:with-lock (lock)
       (loop
+        (event-protocol:check-cancel token)
         (when (io-group-closed-p group)
           (error 'http-client-closed-error))
         (let ((max (io-group-max-in-flight group))
@@ -484,7 +486,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
     ;; the I/O thread would stall every request on the loop (#107).
     (%preload-for-request client request)
     (multiple-value-bind (syms vals) (%capture-specials)
-      (%acquire-slot group host)
+      (%acquire-slot group host (http-request-token request))
       (setf (io-call-slot-p call) t)
       ;; The worker is picked once the slot is held: its load is then what
       ;; runs on it, not what waits for the limit.
