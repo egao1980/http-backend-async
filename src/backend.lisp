@@ -707,9 +707,7 @@ while the request runs (%WATCH-TOKEN).")
                      (error 'http-tls-error
                             :message "refusing a cleartext write to an https:// proxy"))
                    (multiple-value-bind (n want)
-                       (if tls
-                           (tls-write-octets tls octets from to)
-                           (values (socket-send-octets sock octets from to) nil))
+                       (transport-write-octets tls sock octets from to)
                      (cond
                        ((null n) (values from nil want))
                        ((zerop n) (values from nil nil))
@@ -1171,59 +1169,59 @@ while the request runs (%WATCH-TOKEN).")
                                    (or (eq negotiated-version :http/2)
                                        (http1-keeps-alive-p headers*))))
                         (failing-as (fail http-redirect-error http-error)
-                                    (let ((next (resolve-redirect-uri uri location))
-                                          (hop-reuse reuse-ok-p)
-                                          (hop-https https)
-                                          (hop-idle-timeout (keep-alive-timeout hdrs)))
-                                      (when (and stream-body-p
-                                                 (redirect-keeps-body-p status method))
-                                        (error 'http-protocol-error
-                                               :message
-                                               "cannot replay streamed request body on redirect"))
-                                      (multiple-value-bind (m u h b ho po https?)
-                                          (prepare-redirect-hop status uri next method body-octets
-                                                                headers cookie-jar ae)
-                                        ;; the socket being released belongs to the old origin
-                                        (setf previous-pool-key pool-key*)
-                                        (setf method m
-                                              uri u
-                                              body-octets b
-                                              body-stream-src nil
-                                              stream-body-p nil
-                                              chunked-p nil
-                                              chunk-frame nil
-                                              host ho
-                                              port po
-                                              https https?
-                                              scheme (if https? "https" "http")
-                                              wpos 0
-                                              phase :reconnect)
-                                        ;; This hop's own route (#82): its proxy, asked again for
-                                        ;; the new URL, what to dial, absolute-form or CONNECT,
-                                        ;; its pool key. Then its request: Proxy-Authorization
-                                        ;; only on an absolute-form hop to the proxy, never
-                                        ;; inside a tunnel to the origin.
-                                        (setf route (hop-route (resolve-proxy proxy-cfg uri) uri)
-                                              pool-key* (loop-pool-key (concatenate 'string (route-pool-key route)
-                                                                                    (first (%ss-tls-opts st)))
-                                                                       event-loop)
-                                              headers (add-proxy-authorization h route)
-                                              req-octets (build-request-octets
-                                                          method uri headers body-octets
-                                                          :absolute-p (route-absolute-form-p route)
-                                                          :keep-alive keep-alive-p))
-                                        (reset-parser)
-                                        (next-tick
-                                         (lambda ()
-                                           (unless (async-request-canceled-p handle)
-                                             ;; Prefer pool release over hard close when
-                                             ;; the redirect hop can reuse the socket.
-                                             (release-or-close :key previous-pool-key
-                                                               :reuse hop-reuse
-                                                               :conn-https hop-https
-                                                               :idle-timeout hop-idle-timeout)
-                                             (setf (async-request-canceled-p handle) nil)
-                                             (do-connect)))))))))))
+                          (let ((next (resolve-redirect-uri uri location))
+                                (hop-reuse reuse-ok-p)
+                                (hop-https https)
+                                (hop-idle-timeout (keep-alive-timeout hdrs)))
+                            (when (and stream-body-p
+                                       (redirect-keeps-body-p status method))
+                              (error 'http-protocol-error
+                                     :message
+                                     "cannot replay streamed request body on redirect"))
+                            (multiple-value-bind (m u h b ho po https?)
+                                (prepare-redirect-hop status uri next method body-octets
+                                                      headers cookie-jar ae)
+                              ;; the socket being released belongs to the old origin
+                              (setf previous-pool-key pool-key*)
+                              (setf method m
+                                    uri u
+                                    body-octets b
+                                    body-stream-src nil
+                                    stream-body-p nil
+                                    chunked-p nil
+                                    chunk-frame nil
+                                    host ho
+                                    port po
+                                    https https?
+                                    scheme (if https? "https" "http")
+                                    wpos 0
+                                    phase :reconnect)
+                              ;; This hop's own route (#82): its proxy, asked again for
+                              ;; the new URL, what to dial, absolute-form or CONNECT,
+                              ;; its pool key. Then its request: Proxy-Authorization
+                              ;; only on an absolute-form hop to the proxy, never
+                              ;; inside a tunnel to the origin.
+                              (setf route (hop-route (resolve-proxy proxy-cfg uri) uri)
+                                    pool-key* (loop-pool-key (concatenate 'string (route-pool-key route)
+                                                                          (first (%ss-tls-opts st)))
+                                                             event-loop)
+                                    headers (add-proxy-authorization h route)
+                                    req-octets (build-request-octets
+                                                method uri headers body-octets
+                                                :absolute-p (route-absolute-form-p route)
+                                                :keep-alive keep-alive-p))
+                              (reset-parser)
+                              (next-tick
+                               (lambda ()
+                                 (unless (async-request-canceled-p handle)
+                                   ;; Prefer pool release over hard close when
+                                   ;; the redirect hop can reuse the socket.
+                                   (release-or-close :key previous-pool-key
+                                                     :reuse hop-reuse
+                                                     :conn-https hop-https
+                                                     :idle-timeout hop-idle-timeout)
+                                   (setf (async-request-canceled-p handle) nil)
+                                   (do-connect)))))))))))
                  (finish-response ()
                    (cond
                      (streaming-final-p
@@ -1570,26 +1568,24 @@ while the request runs (%WATCH-TOKEN).")
                    "Drive TUNNEL, the proxy's handshake; then start on the origin. Inside the
    TLS session of an https:// proxy when there is one (#53)."
                    (failing-as (fail http-connection-error http-error)
-                               (loop
-                                                        (let ((out (handshake-output tunnel)))
-                                                          (if out
-                                                              (multiple-value-bind (pos done want)
-                                                                  (%write-octets out (handshake-sent tunnel) (length out))
-                                                                (setf (handshake-sent tunnel) pos)
-                                                                (cond
-                                                                  (want (arm-tls-want want) (return))
-                                                                  ((not done) (arm-io :write) (return))
-                                                                  (t (setf (handshake-output tunnel) nil)
-                                                                     (arm-io :read))))
-                                                              (multiple-value-bind (n want)
-                                                                  (if tls
-                                                                      (tls-read-octets tls recv-buf)
-                                                                      (values (socket-recv-octets sock recv-buf) nil))
-                                                                (cond
-                                                                  (want (arm-tls-want want) (return))
-                                                                  ((null n) (arm-io :read) (return))
-                                                                  ((eq :done (handshake-feed tunnel recv-buf n))
-                                                                   (return (begin-origin-io))))))))))
+                     (loop
+                       (let ((out (handshake-output tunnel)))
+                         (if out
+                             (multiple-value-bind (pos done want)
+                                 (%write-octets out (handshake-sent tunnel) (length out))
+                               (setf (handshake-sent tunnel) pos)
+                               (cond
+                                 (want (arm-tls-want want) (return))
+                                 ((not done) (arm-io :write) (return))
+                                 (t (setf (handshake-output tunnel) nil)
+                                    (arm-io :read))))
+                             (multiple-value-bind (n want)
+                                 (transport-read-octets tls sock recv-buf)
+                               (cond
+                                 (want (arm-tls-want want) (return))
+                                 ((null n) (arm-io :read) (return))
+                                 ((eq :done (handshake-feed tunnel recv-buf n))
+                                  (return (begin-origin-io))))))))))
                  (begin-handshake (handshake)
                    (setf tunnel handshake
                          phase :handshake)
@@ -1655,9 +1651,7 @@ while the request runs (%WATCH-TOKEN).")
                         (return)))))
                  (arm-tls-want (want)
                    "Map TLS WANT_* to a single register-io direction (never :read-write)."
-                   (arm-io (ecase want
-                             (:want-read :read)
-                             (:want-write :write))))
+                   (arm-io (want-direction want)))
                  (do-write ()
                    "Write headers (+ optional body vector), or streamed body."
                    (loop
@@ -1719,9 +1713,7 @@ while the request runs (%WATCH-TOKEN).")
                      (when read-paused-p
                        (return))
                      (multiple-value-bind (n want)
-                         (if tls
-                             (tls-read-octets tls recv-buf)
-                             (values (socket-recv-octets sock recv-buf) nil))
+                         (transport-read-octets tls sock recv-buf)
                        (cond
                          ((null n)
                           (when want (arm-tls-want want))

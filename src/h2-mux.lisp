@@ -164,9 +164,7 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
 (defgeneric h2-mux-read (mux buffer)
   (:documentation "Read into BUFFER. → count, 0 on EOF, or (values NIL want).")
   (:method ((mux h2-mux) buffer)
-    (if (async-h2-conn-tls mux)
-        (tls-read-octets (async-h2-conn-tls mux) buffer)
-        (values (socket-recv-octets (async-h2-conn-socket mux) buffer) nil))))
+    (transport-read-octets (async-h2-conn-tls mux) (async-h2-conn-socket mux) buffer)))
 
 (defgeneric h2-mux-read-pending-p (mux)
   (:documentation "True when the transport holds octets the socket will not
@@ -177,9 +175,8 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
 (defgeneric h2-mux-write (mux octets start end)
   (:documentation "Write OCTETS[START,END). → count, or (values NIL want).")
   (:method ((mux h2-mux) octets start end)
-    (if (async-h2-conn-tls mux)
-        (tls-write-octets (async-h2-conn-tls mux) octets start end)
-        (values (socket-send-octets (async-h2-conn-socket mux) octets start end) nil))))
+    (transport-write-octets (async-h2-conn-tls mux) (async-h2-conn-socket mux)
+                            octets start end)))
 
 (defgeneric h2-mux-schedule (mux function)
   (:documentation "Call FUNCTION from MUX's event loop soon, not from the caller.")
@@ -419,7 +416,7 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
                                         :message (%h2-condition-message e)))))))
 
 (defun %arm-want (mux want)
-  (h2-mux-arm mux (ecase want (:want-read :read) (:want-write :write))))
+  (h2-mux-arm mux (want-direction want)))
 
 (defun h2-mux-flush-out (mux)
   "Write the queued output. T when all of it went out; NIL when the socket would

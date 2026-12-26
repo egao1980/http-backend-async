@@ -267,11 +267,6 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
              (async-ws-io-handle conn)
              (register-io eb el fd direction on-io))))))
 
-(defun %async-ws-arm-tls-want (conn want on-io)
-  (%async-ws-arm-io conn
-                    (ecase want (:want-read :read) (:want-write :write))
-                    on-io))
-
 (defun %async-ws-write-octets (conn octets from to)
   (multiple-value-bind (n want)
       (tls-write-octets (async-ws-tls conn) octets from to)
@@ -475,35 +470,18 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                             (h2-session (async-ws-h2-session conn))
                             (h2-stream (async-ws-h2-stream conn))
                             (phase (async-ws-phase conn))
-                            (io-handle (async-ws-io-handle conn))
-                            (io-dir (async-ws-io-dir conn))
                             (out (async-ws-out conn))
                             (out-pos (async-ws-out-pos conn)))
             (labels
                 ((next-tick (fn)
                    (sleep* event-backend event-loop 0 :callback fn))
                  (arm-io (direction)
-                   (unless fd
-                     (error 'ws-protocol:ws-connection-error
-                            :message "arm-io before connect"))
-                   (when finished-p (return-from arm-io nil))
-                   (cond
-                     ((and io-handle (eq io-dir direction)) nil)
-                     (io-handle
-                      (update-io event-backend io-handle direction)
-                      (setf io-dir direction))
-                     (t
-                      (setf io-dir direction
-                            io-handle (register-io event-backend event-loop fd
-                                                   direction #'on-io)))))
+                   (unless finished-p
+                     (%async-ws-arm-io conn direction #'on-io)))
                  (arm-tls-want (want)
-                   (arm-io (ecase want
-                             (:want-read :read)
-                             (:want-write :write))))
+                   (arm-io (want-direction want)))
                  (stop-io-and-timer ()
-                   (when io-handle
-                     (ignore-errors (cancel event-backend io-handle))
-                     (setf io-handle nil io-dir nil))
+                   (%async-ws-stop-io conn)
                    (when timer
                      (ignore-errors (cancel event-backend timer))
                      (setf timer nil)))
@@ -515,29 +493,13 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                      (ignore-errors (close-socket sock))
                      (handler-case (funcall eb-cb condition)
                        (error (e) (warn "ws error-callback failed: ~A" e)))))
-                 (write-octets (octets from to)
-                   (multiple-value-bind (n want)
-                       (tls-write-octets tls octets from to)
-                     (cond
-                       ((null n) (values from nil want))
-                       ((zerop n) (values from nil nil))
-                       (t
-                        (let ((pos (+ from n)))
-                          (values pos (>= pos to) nil))))))
                  (flush-out ()
-                   (loop
-                     (when (or (null out) (>= out-pos (length out)))
-                       (setf out nil out-pos 0)
-                       (when (h2-pump-pending-out-p h2-pump)
-                         (setf out (h2-pump-take-out h2-pump) out-pos 0))
-                       (unless out (return t)))
-                     (multiple-value-bind (pos done want)
-                         (write-octets out out-pos (length out))
-                       (setf out-pos pos)
-                       (cond
-                         (want (arm-tls-want want) (return nil))
-                         ((not done) (return nil))
-                         (t (setf out nil out-pos 0))))))
+                   "T once all is written; NIL while the socket or TLS holds it up."
+                   (let ((state (%async-ws-flush-out conn)))
+                     (case state
+                       (:drained t)
+                       (:blocked nil)
+                       (t (arm-tls-want state) nil))))
                  (deliver-open ()
                    (unless finished-p
                      (setf finished-p t)
@@ -551,10 +513,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                      (setf phase :ws-open)
                      (%async-ws-install-parser conn)
                      ;; Re-arm with connection steady-state callback.
-                     (when io-handle
-                       (ignore-errors (cancel event-backend io-handle))
-                       (setf io-handle nil
-                             io-dir nil))
+                     (%async-ws-stop-io conn)
                      (%async-ws-arm-io conn :read
                                        (%async-ws-io-callback conn))
                      (%async-ws-fire conn :open)
