@@ -67,6 +67,42 @@
                                    sum n while (= n 4096)))))
           (close-http-client client))))))
 
+(deftest a-stale-h2-connection-is-replaced
+  "#201: the origin restarts while its connection sits in the pool."
+  (with-async-test (eb el hb)
+    (let* ((pool (make-lru-connection-pool :max-size 8))
+           (client (make-http-client hb :http-version :http/2 :pool pool))
+           (servers '())
+           (port 0))
+      (flet ((start-origin ()
+               (multiple-value-bind (server url)
+                   (http2/server:start port :dispatcher 'http2/server:detached-threaded-dispatcher
+                                            :host "127.0.0.1")
+                 (push server servers)
+                 (setf port (puri:uri-port url))))
+             (stop-origin ()
+               (ignore-errors (http2/server:stop (pop servers)))
+               ;; the loop runs on: the closing server is seen or not, both must work
+               (await (event-protocol/promises:sleep-promise el 0.5) :timeout 5.0))
+             (request (method)
+               (%outcome (request-async method
+                                        (format nil "http://127.0.0.1:~D/http-backend-async/h2c-echo" port)
+                                        :client client :accept-encoding nil))))
+        (unwind-protect
+             (progn
+               (start-origin)
+               (ok (= 200 (response-status (request :get))))
+               (stop-origin)
+               (start-origin)
+               (let ((again (request :get)))
+                 (ok (and (typep again 'http-response) (= 200 (response-status again)))
+                     (format nil "a GET is sent again: ~A" again)))
+               (stop-origin)
+               (start-origin)
+               (ok (typep (request :post) 'http-connection-error) "a POST is not"))
+          (loop while servers do (ignore-errors (http2/server:stop (pop servers))))
+          (drop-loop-connections pool el))))))
+
 (deftest h2c-is-never-guessed
   (with-async-test (eb el hb)
     (with-fixture (fixture http-fixture)

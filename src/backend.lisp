@@ -766,18 +766,19 @@ while the request runs (%WATCH-TOKEN).")
                          from-pool-p nil
                          reuse-ok-p nil))
                  (stale-pooled-p ()
-                   "T when this HTTP/1.1 request went out on a pooled socket, no
-  response octet came back, and it may be sent again: the
-  server closed the idle connection (Keep-Alive timeout)
-  before it read the request. Only idempotent methods with a
-  replayable body (RFC 9110 §9.2.2), and only once. A client
-  made with :RETRY-STALE-NON-IDEMPOTENT T replays any method,
-  once it was written whole (#77)."
+                   "T when this request went out on a pooled connection, nothing of the response
+   came back, and it may be sent again: the server closed the idle connection
+   (Keep-Alive timeout, restart) before it read the request. For HTTP/2 the
+   whole connection must be gone, not this stream alone (#201). Only idempotent
+   methods with a replayable body (RFC 9110 §9.2.2), and only once. A client
+   made with :RETRY-STALE-NON-IDEMPOTENT T replays any method over HTTP/1.1,
+   once it was written whole (#77)."
                    (and from-pool-p
                         (not stale-retried-p)
-                        (null h2-mux)
+                        (or (null h2-mux) (eq (h2-mux-state h2-mux) :dead))
                         (zerop response-octets-seen)
                         (not stream-body-p)
+                        (not h2-req-end-p)         ; a streamed upload that was sent whole
                         (or replay-octets req-octets)
                         (or (member (string-upcase (string method))
                                     '("GET" "HEAD" "OPTIONS" "TRACE" "PUT" "DELETE")
@@ -791,7 +792,10 @@ while the request runs (%WATCH-TOKEN).")
                        (ignore-errors (cancel event-backend io))
                        (setf (async-request-io-handle handle) nil))
                      (setf io-dir nil
-                           io-cell nil)
+                           io-cell nil
+                           h2-mux nil
+                           h2-req-stream nil
+                           (async-request-cancel-hook handle) nil)
                      (ignore-errors (tls-close tls))
                      (ignore-errors (close-socket sock))
                      (setf tls nil
@@ -1312,7 +1316,7 @@ while the request runs (%WATCH-TOKEN).")
                             :history-for-final (nreverse (copy-list history))))
                      (deliver-stream streamed-response)))
                  (on-h2-headers (h2-stream)
-                   (touch)
+                   (touch) (setf response-octets-seen 1)
                    (multiple-value-bind (status headers*)
                        (h2-streaming-status-headers h2-stream)
                      (let ((set-cookies
@@ -1465,6 +1469,10 @@ while the request runs (%WATCH-TOKEN).")
                          sock nil
                          tls nil
                          fd nil))
+                 (on-h2-error (condition)
+                   (if (stale-pooled-p)
+                       (retry-on-fresh-connection)
+                       (fail condition)))
                  (begin-h2 (&key mux)
                    "Open this request's stream on MUX, or on a new H2-MUX for the
                   connection that just negotiated h2 (its session writes the
@@ -1496,13 +1504,13 @@ while the request runs (%WATCH-TOKEN).")
                            h2-callback-finished-p nil
                            h2-req-end-p nil
                            streamed-response nil
-                           (fill-pointer h2-body-buf) 0)
+                           (fill-pointer h2-body-buf) 0 response-octets-seen 0)
                      (ensure-http-version-available version-pref negotiated-version
                                                     :backend-name "async")
                      ;; Stream uploads: HEADERS without END_STREAM, DATA as we read.
                      (handler-case
                          (setf h2-req-stream
-                               (h2-mux-open-stream mux #'fail #'try-h2-request-body
+                               (h2-mux-open-stream mux #'on-h2-error #'try-h2-request-body
                                                    method uri headers
                                                    :end-stream (not stream-body-p)
                                                    :body (if stream-body-p nil body-octets))

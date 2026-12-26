@@ -44,6 +44,9 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
   for `:http-version :http/2` on an `http://` URL. It is pooled and
   multiplexed like h2 over TLS. `:auto` on `http://` stays HTTP/1.1; an HTTP
   proxy cannot carry it (`http-version-not-available`), a SOCKS5 one can.
+- A pooled HTTP/2 connection that the peer closed is replaced: an idempotent
+  request with a replayable body is sent again once, as over HTTP/1.1
+  (0.9.0, #201)
 - HTTP/2 over ALPN `h2`, multiplexed: one pooled `h2-mux` per origin and event
   loop carries concurrent requests as streams, up to the peer's
   `SETTINGS_MAX_CONCURRENT_STREAMS` (RFC 9113 §5.1.2) capped by
