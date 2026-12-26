@@ -40,6 +40,13 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
   sink is signalled as it is, not as "response parse failed"
 - Bodies via `http-protocol` ≥ **0.2.0**: `:form-data` / typed `:data` / `:content` / streams
 - Live CE tests: `HTTP_ASYNC_LIVE=1` (default in CI) → httpbingo `/gzip` `/brotli`
+- HTTP/2 without TLS (h2c, prior knowledge, RFC 9113 §3.3; 0.9.0, #190): ask
+  for `:http-version :http/2` on an `http://` URL. It is pooled and
+  multiplexed like h2 over TLS. `:auto` on `http://` stays HTTP/1.1; an HTTP
+  proxy cannot carry it (`http-version-not-available`), a SOCKS5 one can.
+- A pooled HTTP/2 connection that the peer closed is replaced: an idempotent
+  request with a replayable body is sent again once, as over HTTP/1.1
+  (0.9.0, #201)
 - HTTP/2 over ALPN `h2`, multiplexed: one pooled `h2-mux` per origin and event
   loop carries concurrent requests as streams, up to the peer's
   `SETTINGS_MAX_CONCURRENT_STREAMS` (RFC 9113 §5.1.2) capped by
@@ -47,7 +54,11 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
   the next request queues (FIFO) for its next free stream, and dials another
   connection only after `*h2-stream-wait-timeout*` (2 s; NIL dials at once) or
   when `*h2-max-stream-waiters*` (32) already wait. Needs http2
-  ≥ 2.1.2 to read the peer's limit — older http2 reuses one stream at a time.
+  ≥ 2.2.8 (0.9.0, #184): the code that calls it is the system
+  `http-backend-async/http2`, loaded on first use; `http-backend-async/ws` is
+  the same for fast-websocket. Depending on `http2/client` alone no longer
+  readies HTTP/2 inside a running ASDF operation: depend on
+  `http-backend-async/h2`.
   Live h2 tests: `HTTP_ASYNC_H2_LIVE=1`
 - Timeouts follow `http-protocol:http-timeout`: `:connect` bounds TCP/proxy/TLS
   setup, `:read` the silence between octets (a stream that keeps arriving is
@@ -336,6 +347,7 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   connection reused); concurrent callers spread over the workers.
 - Which group: a client made with `:io-loop :own` owns one, made lazily
   (the thread starts with its first request) and stopped by
+  `http:close-http-client` / `http:with-client` (0.9.0, #192) or
   `close-async-client`. Every other client (the default `:shared`, and the
   client `http:request` makes per call) uses the process-wide group of the
   event backend class `*event-backend-maker*` returns. `shutdown-io-groups`
@@ -347,6 +359,10 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   the loop (`loop-pool-key`), so a connection is never driven by two loops.
   Keep-alive connections and HTTP/2 streams are reused across calls and
   threads on the same loop. A closed group closes its pooled connections.
+- A loop of your own: call `(drop-loop-connections pool loop)` on its thread
+  before `close-event-loop` (0.9.0, #196). It discards the loop's idle
+  connections, which no later request could take, and returns their count. The
+  backend does it for the loops it makes itself.
 - In-flight limit per group: `*max-in-flight*` (64) requests at once,
   `*max-in-flight-per-host*` (16) to one origin, over all its I/O threads. More wait for a slot; they
   never fail for it. Per client: `:max-in-flight` / `:max-in-flight-per-host`
@@ -366,6 +382,12 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   waiting with `http-client-closed-error` (not retried). If the I/O thread
   dies, its requests fail with `io-loop-error` at once and the next request
   starts a new thread.
+- Cancel token (0.9.0, #191): `(make-http-request … :token token)` with an
+  `event-protocol` cancel token. Canceling it, from any thread, or its
+  deadline aborts the request in any phase: the connection closes (an HTTP/2
+  stream is reset, its connection stays) and the request, or the streamed
+  body's reader, gets the token's reason (`event-canceled`,
+  `event-timeout`). A canceled token fails a request before it connects.
 - A caller that bound `event-protocol:*event-backend*` and `*event-loop*`
   keeps the old behaviour: `send` runs that loop on its own thread, and
   `send-async` uses the bound loop. A blocking `send` from a callback on the

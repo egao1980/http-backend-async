@@ -437,6 +437,28 @@
         ((:want-read :want-write) (values nil status))
         (:eof 0)))))
 
+;;; One connection's octets, with or without TLS (#185): what SEND-ASYNC, the
+;;; proxy handshakes and H2-MUX read and write through.
+(defun transport-read-octets (tls socket buffer)
+  "Read into BUFFER from the session TLS, or from SOCKET when TLS is NIL. → count,
+   0 on EOF, or (values NIL want): WANT is NIL when SOCKET would block."
+  (if tls
+      (tls-read-octets tls buffer)
+      (values (socket-recv-octets socket buffer) nil)))
+
+(defun transport-write-octets (tls socket octets start end)
+  "Write OCTETS[START,END) as TRANSPORT-READ-OCTETS reads. → count, or
+   (values NIL want)."
+  (if tls
+      (tls-write-octets tls octets start end)
+      (values (socket-send-octets socket octets start end) nil)))
+
+(defun want-direction (want)
+  "The one direction to poll for TLS's WANT (never :READ-WRITE)."
+  (ecase want
+    (:want-read :read)
+    (:want-write :write)))
+
 (defun tls-pending-p (session)
   "True when OpenSSL holds decrypted bytes SSL_read has not returned yet. The
    socket will not signal them: the record is already off the wire.

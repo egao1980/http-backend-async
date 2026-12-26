@@ -65,7 +65,6 @@
     *pool-idle-limit*
     *probe-idle-sockets*
     *h2-max-streams-per-connection*
-    *h2-unknown-peer-max-streams*
     *h2-stream-wait-timeout*
     *h2-max-stream-waiters*)
   "Specials a request reads when it starts. The caller's values are bound
@@ -239,7 +238,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
     (unless (eq phase :run)
       (when (eq phase :done)
         (dolist (pool pools)
-          (ignore-errors (%pool-drop-loop pool el))))
+          (ignore-errors (drop-loop-connections pool el))))
       (when el
         (ignore-errors (close-event-loop eb el))))))
 
@@ -320,13 +319,15 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
                 (or (quri:uri-port uri) ""))
         "")))
 
-(defun %acquire-slot (group host)
+(defun %acquire-slot (group host &optional token)
   "Wait for an in-flight slot of GROUP for HOST. Never fails for the limit;
-   HTTP-CLIENT-CLOSED-ERROR once GROUP is closed."
+   HTTP-CLIENT-CLOSED-ERROR once GROUP is closed, the reason of TOKEN (a cancel
+   token or NIL) within a second of its cancel."
   (let ((lock (io-group-lock group))
         (per-host (io-group-per-host group)))
     (stack-concurrency:with-lock (lock)
       (loop
+        (event-protocol:check-cancel token)
         (when (io-group-closed-p group)
           (error 'http-client-closed-error))
         (let ((max (io-group-max-in-flight group))
@@ -458,14 +459,13 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   (%call-release call))
 
 (defun %preload-for-request (client request)
-  "Load what REQUEST may need on first use (http2/client for an https URL
-   that may negotiate h2), so the I/O thread does not."
+  "Load what REQUEST may need on first use (http2/client for a URL that may use
+   h2), so the I/O thread does not."
   (let ((url (http-request-url request)))
     (when (and (stringp url)
-               (>= (length url) 6)
-               (string-equal "https:" url :end2 6)
-               (not (eq (ignore-errors (effective-http-version client request))
-                        :http/1.1)))
+               (request-may-use-h2-pool-p
+                (and (>= (length url) 6) (string-equal "https:" url :end2 6))
+                (ignore-errors (effective-http-version client request))))
       (ensure-http2))))
 
 (defun %send-on-group (group backend client request &key timeout-seconds)
@@ -484,7 +484,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
     ;; the I/O thread would stall every request on the loop (#107).
     (%preload-for-request client request)
     (multiple-value-bind (syms vals) (%capture-specials)
-      (%acquire-slot group host)
+      (%acquire-slot group host (http-request-token request))
       (setf (io-call-slot-p call) t)
       ;; The worker is picked once the slot is held: its load is then what
       ;; runs on it, not what waits for the limit.
@@ -678,6 +678,9 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
   (when-let ((g (getf (http-client-defaults client) :io-group)))
     (close-io-group g))
   client)
+
+(defmethod backend-close-client ((backend async-backend) client)
+  (close-async-client client))
 
 (defun shutdown-io-groups ()
   "Close every I/O group, shared and owned. Runs at process exit and before

@@ -29,7 +29,8 @@
   t)
 
 (defmethod backend-http-versions ((backend async-backend))
-  "RFC 9112 + RFC 9113 (ALPN h2). Cleartext h2c = not yet."
+  "RFC 9112 + RFC 9113: h2 by ALPN on https://, with prior knowledge (h2c, a
+   forced :HTTP/2) on http://."
   (declare (ignore backend))
   '(:http/1.1 :http/2))
 
@@ -258,7 +259,6 @@ reused when IDLE-TIMEOUT is NIL (the pool's POOL-IDLE-LIMIT), or NIL.")
        (async-h2-conn-session c)
        (async-h2-conn-pump c)
        (async-h2-conn-event-loop c)
-       (async-h2-conn-https-p c)
        (async-h2-conn-socket c)
        (ignore-errors (usocket:socket (async-h2-conn-socket c)))))
 
@@ -278,9 +278,11 @@ reused when IDLE-TIMEOUT is NIL (the pool's POOL-IDLE-LIMIT), or NIL.")
   (concatenate 'string key "|h2"))
 
 (defun request-may-use-h2-pool-p (https version-pref)
-  "HTTPS requests that may negotiate h2. Cleartext h2c is not pooled.
-   Forced :http/1.1 must not be handed an h2 session."
-  (and https (not (eq version-pref :http/1.1))))
+  "HTTPS requests that may negotiate h2, and http:// ones forced to :HTTP/2 (h2c,
+   #190). Forced :http/1.1 must not be handed an h2 session."
+  (if https
+      (not (eq version-pref :http/1.1))
+      (http2-prior-knowledge-p version-pref "http")))
 
 (defun acquire-pooled-connection (pool key event-loop &key https version-pref)
   "Return (values CONNECTION KIND). KIND is :h2, :http/1.1, or NIL.
@@ -303,7 +305,6 @@ reused when IDLE-TIMEOUT is NIL (the pool's POOL-IDLE-LIMIT), or NIL.")
          ;; Full: it re-pools itself when a stream finishes. Dial a new connection.
          (return-from acquire-pooled-connection (values nil nil)))
         ((and (typep h2 'async-pooled-h2-connection)
-              (async-h2-conn-https-p h2)
               (eq (async-h2-conn-event-loop h2) event-loop))
          (return-from acquire-pooled-connection (values h2 :h2)))
         (t
@@ -338,12 +339,38 @@ instead of closing the shared connection.")
               :documentation "The streamed response body (ASYNC-BODY-INPUT-STREAM)
 once headers are delivered with :WANT-STREAM T. CANCEL-REQUEST ends it, so a
 reader never waits on a request that no longer runs.")
+   (token-watch :initform nil :accessor async-request-token-watch
+                :documentation "(cancel-token . registration) of the request's token
+while the request runs (%WATCH-TOKEN).")
    (event-backend :initarg :event-backend :reader async-request-event-backend)
    (event-loop :initarg :event-loop :reader async-request-event-loop)))
+
+;;; A request's cancel token (#191). The token's own callback list takes no lock:
+;;; requests on several I/O threads can share a token, so this backend changes it
+;;; under one lock.
+(defvar *token-watch-guard*
+  (stack-concurrency:make-lock :name "http-backend-async cancel tokens"))
+
+(defun %watch-token (handle token abort)
+  "Call ABORT with the reason once TOKEN is canceled, on the canceling thread,
+   until %UNWATCH-TOKEN."
+  (setf (async-request-token-watch handle)
+        (cons token (stack-concurrency:with-lock (*token-watch-guard*)
+                      (event-protocol:on-cancel
+                       token (lambda (reason) (ignore-errors (funcall abort reason))))))))
+
+(defun %unwatch-token (handle)
+  "The request ended: its token no longer aborts it. Idempotent."
+  (when-let ((watch (shiftf (async-request-token-watch handle) nil)))
+    (stack-concurrency:with-lock (*token-watch-guard*)
+      (event-protocol:remove-on-cancel (car watch) (cdr watch)))))
+
+(defmethod backend-supports-cancel-token-p ((backend async-backend)) t)
 
 (defmethod cancel-request ((backend async-backend) (handle async-request-handle))
   (unless (async-request-canceled-p handle)
     (setf (async-request-canceled-p handle) t)
+    (%unwatch-token handle)
     (when-let ((hook (async-request-cancel-hook handle)))
       (setf (async-request-cancel-hook handle) nil)
       (ignore-errors (funcall hook)))
@@ -441,14 +468,7 @@ reader never waits on a request that no longer runs.")
       (pool-key* nil)
       (previous-pool-key nil)
       ;; HTTPS via HTTP proxy: CONNECT, then TLS
-      (connect-step nil)
-      (connect-out nil)
-      (connect-wpos 0)
-      (connect-in (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-      (socks-step nil)
-      (socks-out nil)
-      (socks-wpos 0)
-      (socks-in (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+      (tunnel nil)    ; the proxy HANDSHAKE of a :CONNECT or :SOCKS5 route
       ;; A pool: advertise keep-alive; release only when the response also
       ;; allows reuse (the fixture often sends Connection: close).
       (keep-alive-p nil)
@@ -501,6 +521,15 @@ reader never waits on a request that no longer runs.")
                                         :http-backend-async)
                                ,st)))
      ,@body))
+
+(defmacro failing-as ((fail type &rest passed) &body body)
+  "Run BODY. An error in it goes to the function named FAIL: one of the PASSED
+   condition types as it is, any other as a TYPE with the same text."
+  (let ((e (gensym "E")))
+    `(handler-case (progn ,@body)
+       ,@(loop for class in passed collect `(,class (,e) (,fail ,e)))
+       (error (,e)
+         (,fail (make-condition ',type :message (princ-to-string ,e)))))))
 
 (defmethod send-async ((backend async-backend) client request
                        &key callback error-callback)
@@ -564,8 +593,7 @@ reader never waits on a request that no longer runs.")
                   the read clock."
                    (setf last-activity (get-internal-real-time)))
                  (connect-phase-p ()
-                   (member phase '(:connect :connecting :socks :http-connect
-                                   :proxy-tls-hs
+                   (member phase '(:connect :connecting :handshake :proxy-tls-hs
                                    :tls-hs :reconnect)))
                  (watchdog-tick ()
                    "The longest the watchdog may sleep: the smaller limit, so a
@@ -679,9 +707,7 @@ reader never waits on a request that no longer runs.")
                      (error 'http-tls-error
                             :message "refusing a cleartext write to an https:// proxy"))
                    (multiple-value-bind (n want)
-                       (if tls
-                           (tls-write-octets tls octets from to)
-                           (values (socket-send-octets sock octets from to) nil))
+                       (transport-write-octets tls sock octets from to)
                      (cond
                        ((null n) (values from nil want))
                        ((zerop n) (values from nil nil))
@@ -739,18 +765,19 @@ reader never waits on a request that no longer runs.")
                          from-pool-p nil
                          reuse-ok-p nil))
                  (stale-pooled-p ()
-                   "T when this HTTP/1.1 request went out on a pooled socket, no
-  response octet came back, and it may be sent again: the
-  server closed the idle connection (Keep-Alive timeout)
-  before it read the request. Only idempotent methods with a
-  replayable body (RFC 9110 §9.2.2), and only once. A client
-  made with :RETRY-STALE-NON-IDEMPOTENT T replays any method,
-  once it was written whole (#77)."
+                   "T when this request went out on a pooled connection, nothing of the response
+   came back, and it may be sent again: the server closed the idle connection
+   (Keep-Alive timeout, restart) before it read the request. For HTTP/2 the
+   whole connection must be gone, not this stream alone (#201). Only idempotent
+   methods with a replayable body (RFC 9110 §9.2.2), and only once. A client
+   made with :RETRY-STALE-NON-IDEMPOTENT T replays any method over HTTP/1.1,
+   once it was written whole (#77)."
                    (and from-pool-p
                         (not stale-retried-p)
-                        (null h2-mux)
+                        (or (null h2-mux) (eq (h2-mux-state h2-mux) :dead))
                         (zerop response-octets-seen)
                         (not stream-body-p)
+                        (not h2-req-end-p)         ; a streamed upload that was sent whole
                         (or replay-octets req-octets)
                         (or (member (string-upcase (string method))
                                     '("GET" "HEAD" "OPTIONS" "TRACE" "PUT" "DELETE")
@@ -764,7 +791,10 @@ reader never waits on a request that no longer runs.")
                        (ignore-errors (cancel event-backend io))
                        (setf (async-request-io-handle handle) nil))
                      (setf io-dir nil
-                           io-cell nil)
+                           io-cell nil
+                           h2-mux nil
+                           h2-req-stream nil
+                           (async-request-cancel-hook handle) nil)
                      (ignore-errors (tls-close tls))
                      (ignore-errors (close-socket sock))
                      (setf tls nil
@@ -846,6 +876,7 @@ reader never waits on a request that no longer runs.")
                    "Stop IO/timer; pool or close after full response / stream EOF."
                    (unless (async-request-canceled-p handle)
                      (setf (async-request-canceled-p handle) t)
+                     (%unwatch-token handle)
                      (release-or-close :force-close force-close)))
                  (will-follow-redirect-p (status headers*)
                    (let ((location (gethash "location" headers*)))
@@ -924,6 +955,9 @@ reader never waits on a request that no longer runs.")
                          phase :write
                          io-dir nil)
                    (arm-io :write)
+                   (kick))
+                 (kick ()
+                   "Run the current phase on the next tick, without waiting for the poller."
                    (next-tick (lambda () (on-io :ok))))
                  (adopt-pooled-h2 (conn)
                    "Open this request's stream on a pooled H2-MUX (no preface).
@@ -933,8 +967,7 @@ reader never waits on a request that no longer runs.")
                       (pool-discard pool conn)
                       (do-connect))
                      ((h2-mux-ready-for-stream-p conn)
-                      (setf https t
-                            from-pool-p t)
+                      (setf from-pool-p t)
                       (begin-h2 :mux conn))
                      (t
                       (unless (or (eq (h2-mux-state conn) :dead)
@@ -973,6 +1006,16 @@ reader never waits on a request that no longer runs.")
                                                (if (car cell)
                                                    (funcall (car cell) status code)
                                                    (on-io status code))))))))))
+                 (abort-from-token (reason)
+                   "The request's token was canceled, on any thread: fail on the loop's next
+  turn, never inside a callback of this request that canceled it."
+                   (call-on-loop (lambda () (fail reason))))
+                 (start ()
+                   "Dial, unless the token was canceled before this turn (#191)."
+                   (let ((token (http-request-token request)))
+                     (if (and token (event-protocol:cancel-token-canceled-p token))
+                         (fail (event-protocol:cancel-token-reason token))
+                         (do-connect))))
                  (do-connect ()
                    (multiple-value-bind (conn kind)
                        (acquire-pooled-connection
@@ -1004,28 +1047,30 @@ reader never waits on a request that no longer runs.")
                                          (do-connect))))))
                        (setf h2-waited-p t))))
                  (dial-origin ()
-                   (handler-case
-                       (multiple-value-bind (usock status)
-                           (tcp-connect-nb (route-host route) (route-port route)
-                                           :addresses (and (eq (route-form route) :direct)
-                                                           (client-connect-addresses
-                                                            (fourth (%ss-tls-opts st))
-                                                            (route-host route)))
-                                           :timeout connect-limit
-                                           :on-async #'on-async-connect)
-                         (setf phase :connecting)
-                         (unless (eq status :async)
-                           (adopt-dialed-socket usock status)))
-                     (http-error (e) (fail e))
-                     (error (e)
-                       (fail (make-condition 'http-connection-error
-                                             :message (princ-to-string e))))))
+                   (failing-as (fail http-connection-error http-error)
+                               (when (and (route-absolute-form-p route)
+                                          (http2-prior-knowledge-p version-pref scheme))
+                                 (error 'http-version-not-available
+                                        :requested :http/2
+                                        :negotiated nil
+                                        :message "no cleartext HTTP/2 through an HTTP proxy"))
+                               (multiple-value-bind (usock status)
+                                   (tcp-connect-nb (route-host route) (route-port route)
+                                                   :addresses (and (eq (route-form route) :direct)
+                                                                   (client-connect-addresses
+                                                                    (fourth (%ss-tls-opts st))
+                                                                    (route-host route)))
+                                                   :timeout connect-limit
+                                                   :on-async #'on-async-connect)
+                                 (setf phase :connecting)
+                                 (unless (eq status :async)
+                                   (adopt-dialed-socket usock status)))))
                  (adopt-dialed-socket (usock status)
                    (setf sock usock
                          (async-request-socket handle) sock
                          fd (socket-fd sock)
                          from-pool-p nil
-                         phase :connecting)
+                         phase :connecting tunnel nil)
                    (ecase status
                      (:connected (on-connected))
                      (:pending (arm-io :write))))
@@ -1045,11 +1090,8 @@ reader never waits on a request that no longer runs.")
                                    (make-condition 'http-connection-error
                                                    :message (princ-to-string condition)))))
                         (t
-                         (handler-case (adopt-dialed-socket usock :connected)
-                           (http-error (e) (fail e))
-                           (error (e)
-                             (fail (make-condition 'http-connection-error
-                                                   :message (princ-to-string e))))))))))
+                         (failing-as (fail http-connection-error http-error)
+                                     (adopt-dialed-socket usock :connected)))))))
                  (fail (condition)
                    ;; After COMPLETE-REQUEST a late error (e.g. a stray ARM-IO
                    ;; from the reader thread) must not poison a body that was
@@ -1126,64 +1168,60 @@ reader never waits on a request that no longer runs.")
                               (and keep-alive-p
                                    (or (eq negotiated-version :http/2)
                                        (http1-keeps-alive-p headers*))))
-                        (handler-case
-                            (let ((next (resolve-redirect-uri uri location))
-                                  (hop-reuse reuse-ok-p)
-                                  (hop-https https)
-                                  (hop-idle-timeout (keep-alive-timeout hdrs)))
-                              (when (and stream-body-p
-                                         (redirect-keeps-body-p status method))
-                                (error 'http-protocol-error
-                                       :message
-                                       "cannot replay streamed request body on redirect"))
-                              (multiple-value-bind (m u h b ho po https?)
-                                  (prepare-redirect-hop status uri next method body-octets
-                                                        headers cookie-jar ae)
-                                ;; the socket being released belongs to the old origin
-                                (setf previous-pool-key pool-key*)
-                                (setf method m
-                                      uri u
-                                      body-octets b
-                                      body-stream-src nil
-                                      stream-body-p nil
-                                      chunked-p nil
-                                      chunk-frame nil
-                                      host ho
-                                      port po
-                                      https https?
-                                      scheme (if https? "https" "http")
-                                      wpos 0
-                                      phase :reconnect)
-                                ;; This hop's own route (#82): its proxy, asked again for
-                                ;; the new URL, what to dial, absolute-form or CONNECT,
-                                ;; its pool key. Then its request: Proxy-Authorization
-                                ;; only on an absolute-form hop to the proxy, never
-                                ;; inside a tunnel to the origin.
-                                (setf route (hop-route (resolve-proxy proxy-cfg uri) uri)
-                                      pool-key* (loop-pool-key (concatenate 'string (route-pool-key route)
-                                                                            (first (%ss-tls-opts st)))
-                                                               event-loop)
-                                      headers (add-proxy-authorization h route)
-                                      req-octets (build-request-octets
-                                                  method uri headers body-octets
-                                                  :absolute-p (route-absolute-form-p route)
-                                                  :keep-alive keep-alive-p))
-                                (reset-parser)
-                                (next-tick
-                                 (lambda ()
-                                   (unless (async-request-canceled-p handle)
-                                     ;; Prefer pool release over hard close when
-                                     ;; the redirect hop can reuse the socket.
-                                     (release-or-close :key previous-pool-key
-                                                       :reuse hop-reuse
-                                                       :conn-https hop-https
-                                                       :idle-timeout hop-idle-timeout)
-                                     (setf (async-request-canceled-p handle) nil)
-                                     (do-connect))))))
-                          (http-error (e) (fail e))
-                          (error (e)
-                            (fail (make-condition 'http-redirect-error
-                                                  :message (princ-to-string e)))))))))
+                        (failing-as (fail http-redirect-error http-error)
+                          (let ((next (resolve-redirect-uri uri location))
+                                (hop-reuse reuse-ok-p)
+                                (hop-https https)
+                                (hop-idle-timeout (keep-alive-timeout hdrs)))
+                            (when (and stream-body-p
+                                       (redirect-keeps-body-p status method))
+                              (error 'http-protocol-error
+                                     :message
+                                     "cannot replay streamed request body on redirect"))
+                            (multiple-value-bind (m u h b ho po https?)
+                                (prepare-redirect-hop status uri next method body-octets
+                                                      headers cookie-jar ae)
+                              ;; the socket being released belongs to the old origin
+                              (setf previous-pool-key pool-key*)
+                              (setf method m
+                                    uri u
+                                    body-octets b
+                                    body-stream-src nil
+                                    stream-body-p nil
+                                    chunked-p nil
+                                    chunk-frame nil
+                                    host ho
+                                    port po
+                                    https https?
+                                    scheme (if https? "https" "http")
+                                    wpos 0
+                                    phase :reconnect)
+                              ;; This hop's own route (#82): its proxy, asked again for
+                              ;; the new URL, what to dial, absolute-form or CONNECT,
+                              ;; its pool key. Then its request: Proxy-Authorization
+                              ;; only on an absolute-form hop to the proxy, never
+                              ;; inside a tunnel to the origin.
+                              (setf route (hop-route (resolve-proxy proxy-cfg uri) uri)
+                                    pool-key* (loop-pool-key (concatenate 'string (route-pool-key route)
+                                                                          (first (%ss-tls-opts st)))
+                                                             event-loop)
+                                    headers (add-proxy-authorization h route)
+                                    req-octets (build-request-octets
+                                                method uri headers body-octets
+                                                :absolute-p (route-absolute-form-p route)
+                                                :keep-alive keep-alive-p))
+                              (reset-parser)
+                              (next-tick
+                               (lambda ()
+                                 (unless (async-request-canceled-p handle)
+                                   ;; Prefer pool release over hard close when
+                                   ;; the redirect hop can reuse the socket.
+                                   (release-or-close :key previous-pool-key
+                                                     :reuse hop-reuse
+                                                     :conn-https hop-https
+                                                     :idle-timeout hop-idle-timeout)
+                                   (setf (async-request-canceled-p handle) nil)
+                                   (do-connect)))))))))))
                  (finish-response ()
                    (cond
                      (streaming-final-p
@@ -1268,7 +1306,7 @@ reader never waits on a request that no longer runs.")
                             :history-for-final (nreverse (copy-list history))))
                      (deliver-stream streamed-response)))
                  (on-h2-headers (h2-stream)
-                   (touch)
+                   (touch) (setf response-octets-seen 1)
                    (multiple-value-bind (status headers*)
                        (h2-streaming-status-headers h2-stream)
                      (let ((set-cookies
@@ -1421,7 +1459,11 @@ reader never waits on a request that no longer runs.")
                          sock nil
                          tls nil
                          fd nil))
-                 (begin-h2 (&key mux)
+                 (on-h2-error (condition)
+                   (if (stale-pooled-p)
+                       (retry-on-fresh-connection)
+                       (fail condition)))
+                 (begin-h2 (&key mux received)
                    "Open this request's stream on MUX, or on a new H2-MUX for the
                   connection that just negotiated h2 (its session writes the
                   client preface + SETTINGS, RFC 9113 §3.4). HEADERS go out at
@@ -1439,6 +1481,9 @@ reader never waits on a request that no longer runs.")
                               (session (make-async-h2-session
                                         pump
                                         :stream-class 'async-h2-streaming-client-stream)))
+                         (when received
+                           ;; what the origin sent in the same packet as the proxy's reply
+                           (h2-pump-feed-in pump received))
                          (setf mux (make-h2-mux sock :tls tls
                                                      :session session :pump pump
                                                      :event-backend event-backend
@@ -1452,13 +1497,13 @@ reader never waits on a request that no longer runs.")
                            h2-callback-finished-p nil
                            h2-req-end-p nil
                            streamed-response nil
-                           (fill-pointer h2-body-buf) 0)
+                           (fill-pointer h2-body-buf) 0 response-octets-seen 0)
                      (ensure-http-version-available version-pref negotiated-version
                                                     :backend-name "async")
                      ;; Stream uploads: HEADERS without END_STREAM, DATA as we read.
                      (handler-case
                          (setf h2-req-stream
-                               (h2-mux-open-stream mux #'fail #'try-h2-request-body
+                               (h2-mux-open-stream mux #'on-h2-error #'try-h2-request-body
                                                    method uri headers
                                                    :end-stream (not stream-body-p)
                                                    :body (if stream-body-p nil body-octets))
@@ -1489,11 +1534,11 @@ reader never waits on a request that no longer runs.")
                  (begin-origin-io ()
                    "After TCP (and optional SOCKS), start TLS or HTTP write."
                    (cond
-                     ((and (not https) (eq version-pref :http/2))
-                      (fail (make-condition 'http-version-not-available
-                                            :requested :http/2
-                                            :negotiated nil
-                                            :message "cleartext h2c not implemented")))
+                     ((http2-prior-knowledge-p version-pref scheme)
+                      ;; h2c (RFC 9113 §3.3): the preface goes out at once. The mux takes over
+                      ;; the armed IO handle, so arm it first (a connect may be instant).
+                      (arm-io :write)
+                      (begin-h2 :received (and tunnel (handshake-input tunnel))))
                      (https
                       (setf tls (if (and (route-tls-p route) tls)
                                     ;; TLS to the origin inside the proxy's TLS tunnel (#53)
@@ -1513,195 +1558,48 @@ reader never waits on a request that no longer runs.")
                             (async-request-tls-stream handle) tls
                             phase :tls-hs)
                       (arm-io :write)
-                      (next-tick (lambda () (on-io :ok))))
+                      (kick))
                      (t
                       (setf negotiated-version :http/1.1
                             phase :write)
                       (arm-io :write)
-                      (next-tick (lambda () (on-io :ok))))))
-                 (%socks-append (octets n)
-                   (loop for i below n
-                         do (vector-push-extend (aref octets i) socks-in)))
-                 (%socks-write-step ()
-                   (let ((n (socket-send-octets sock socks-out socks-wpos
-                                                (length socks-out))))
-                     (cond
-                       ((null n) (arm-io :write) nil)
-                       ((zerop n) (arm-io :write) nil)
-                       (t
-                        (incf socks-wpos n)
-                        (if (>= socks-wpos (length socks-out))
-                            t
-                            (progn (arm-io :write) nil))))))
-                 (do-socks ()
-                   "SOCKS5 state machine on the cleartext socket."
-                   (handler-case
-                       (ecase socks-step
-                         (:greet-write
-                          (when (%socks-write-step)
-                            (setf socks-step :greet-read
-                                  (fill-pointer socks-in) 0)
-                            (arm-io :read)))
-                         (:greet-read
-                          (let ((n (socket-recv-octets sock recv-buf)))
-                            (when (null n) (arm-io :read) (return-from do-socks))
-                            (when (zerop n)
-                              (return-from do-socks
-                                (fail (make-condition 'http-connection-error
-                                                      :message "SOCKS5 EOF on greet"))))
-                            (%socks-append recv-buf n)
-                            (when (>= (fill-pointer socks-in) 2)
-                              (unless (= (aref socks-in 0) #x05)
-                                (return-from do-socks
-                                  (fail (make-condition 'http-connection-error
-                                                        :message "not SOCKS5"))))
-                              (let ((method (aref socks-in 1)))
-                                (case method
-                                  (#x00
-                                   (setf socks-out (socks5-connect-request
-                                                    host port
-                                                    :remote-dns (route-remote-dns-p route))
-                                         socks-wpos 0
-                                         socks-step :connect-write)
-                                   (arm-io :write)
-                                   (next-tick #'do-socks))
-                                  (#x02
-                                   (unless (route-user route)
-                                     (return-from do-socks
-                                       (fail (make-condition
-                                              'http-connection-error
-                                              :message "SOCKS5 auth required"))))
-                                   (setf socks-out (socks5-userpass-request
-                                                    (route-user route) (route-password route))
-                                         socks-wpos 0
-                                         socks-step :auth-write)
-                                   (arm-io :write)
-                                   (next-tick #'do-socks))
-                                  (t
-                                   (fail (make-condition
-                                          'http-connection-error
-                                          :message
-                                          (format nil "SOCKS5 method ~D rejected"
-                                                  method)))))))))
-                         (:auth-write
-                          (when (%socks-write-step)
-                            (setf socks-step :auth-read
-                                  (fill-pointer socks-in) 0)
-                            (arm-io :read)))
-                         (:auth-read
-                          (let ((n (socket-recv-octets sock recv-buf)))
-                            (when (null n) (arm-io :read) (return-from do-socks))
-                            (when (zerop n)
-                              (return-from do-socks
-                                (fail (make-condition 'http-connection-error
-                                                      :message "SOCKS5 EOF on auth"))))
-                            (%socks-append recv-buf n)
-                            (when (>= (fill-pointer socks-in) 2)
-                              (unless (zerop (aref socks-in 1))
-                                (return-from do-socks
-                                  (fail (make-condition 'http-connection-error
-                                                        :message "SOCKS5 auth failed"))))
-                              (setf socks-out (socks5-connect-request
-                                               host port
-                                               :remote-dns (route-remote-dns-p route))
-                                    socks-wpos 0
-                                    socks-step :connect-write)
-                              (arm-io :write)
-                              (next-tick #'do-socks))))
-                         (:connect-write
-                          (when (%socks-write-step)
-                            (setf socks-step :connect-read
-                                  (fill-pointer socks-in) 0)
-                            (arm-io :read)))
-                         (:connect-read
-                          (let ((n (socket-recv-octets sock recv-buf)))
-                            (when (null n) (arm-io :read) (return-from do-socks))
-                            (when (zerop n)
-                              (return-from do-socks
-                                (fail (make-condition 'http-connection-error
-                                                      :message "SOCKS5 EOF on connect"))))
-                            (%socks-append recv-buf n)
-                            (let ((len (socks5-reply-length socks-in)))
-                              (when len
-                                (unless (socks5-reply-ok-p socks-in)
-                                  (return-from do-socks
-                                    (fail (make-condition
-                                           'http-connection-error
-                                           :message
-                                           (format nil "SOCKS5 CONNECT failed status=~D"
-                                                   (aref socks-in 1))))))
-                                (begin-origin-io))))))
-                     (http-error (e) (fail e))
-                     (error (e)
-                       (fail (make-condition 'http-connection-error
-                                             :message (princ-to-string e))))))
-                 (%connect-append (octets n)
-                   (loop for i below n
-                         do (vector-push-extend (aref octets i) connect-in)))
-                 (%connect-write-step ()
-                   (multiple-value-bind (pos done want)
-                       ;; inside the TLS session of an https:// proxy (#53)
-                       (%write-octets connect-out connect-wpos (length connect-out))
-                     (setf connect-wpos pos)
-                     (cond
-                      (want (arm-tls-want want) nil)
-                      (done t)
-                      (t (arm-io :write) nil))))
-                 (do-http-connect ()
-                   "HTTP CONNECT tunnel (dexador make-connect-stream) before TLS."
-                   (handler-case
-                       (ecase connect-step
-                         (:write
-                          (when (%connect-write-step)
-                            (setf connect-step :read
-                                  (fill-pointer connect-in) 0)
-                            (arm-io :read)))
-                         (:read
-                          (multiple-value-bind (n want)
-                              ;; inside the TLS session of an https:// proxy (#53)
-                              (if tls
-                                  (tls-read-octets tls recv-buf)
-                                  (values (socket-recv-octets sock recv-buf) nil))
-                            (when (null n)
-                              (if want (arm-tls-want want) (arm-io :read))
-                              (return-from do-http-connect))
-                            (when (zerop n)
-                              (return-from do-http-connect
-                                (fail (make-condition 'http-connection-error
-                                                      :message "proxy CONNECT EOF"))))
-                            (%connect-append recv-buf n)
-                            (let ((max (getf (%ss-limits st) :max-response-header-octets)))
-                              (when (and max (> (length connect-in) max)
-                                         (null (%header-block-end connect-in)))
-                                (error 'http-response-too-large
-                                       :limit-name :max-response-header-octets :limit max
-                                       :detail "proxy CONNECT reply header block over the limit"
-                                       :message "proxy CONNECT reply header block over the limit")))
-                            (let ((hend (%header-block-end connect-in)))
-                              (when hend
-                                (unless (connect-response-ok-p connect-in)
-                                  (return-from do-http-connect
-                                    (fail (make-condition
-                                           'http-connection-error
-                                           :message
-                                           (format nil "proxy CONNECT failed: ~A"
-                                                   (encoding-protocol:decode-utf-8-lenient connect-in :end (min hend 120)))))))
-                                (begin-origin-io))))))
-                     (http-error (e) (fail e))
-                     (error (e)
-                       (fail (make-condition 'http-connection-error
-                                             :message (princ-to-string e))))))
+                      (kick))))
+                 (do-handshake ()
+                   "Drive TUNNEL, the proxy's handshake; then start on the origin. Inside the
+   TLS session of an https:// proxy when there is one (#53)."
+                   (failing-as (fail http-connection-error http-error)
+                     (loop
+                       (let ((out (handshake-output tunnel)))
+                         (if out
+                             (multiple-value-bind (pos done want)
+                                 (%write-octets out (handshake-sent tunnel) (length out))
+                               (setf (handshake-sent tunnel) pos)
+                               (cond
+                                 (want (arm-tls-want want) (return))
+                                 ((not done) (arm-io :write) (return))
+                                 (t (setf (handshake-output tunnel) nil)
+                                    (arm-io :read))))
+                             (multiple-value-bind (n want)
+                                 (transport-read-octets tls sock recv-buf)
+                               (cond
+                                 (want (arm-tls-want want) (return))
+                                 ((null n) (arm-io :read) (return))
+                                 ((eq :done (handshake-feed tunnel recv-buf n))
+                                  (return (begin-origin-io))))))))))
+                 (begin-handshake (handshake)
+                   (setf tunnel handshake
+                         phase :handshake)
+                   (arm-io :write)
+                   (kick))
                  (on-connected ()
                    (set-socket-nonblocking sock t)
                    (cond
                      ((eq (route-form route) :socks5)
-                      (setf phase :socks
-                            socks-step :greet-write
-                            socks-out (socks5-greeting :username (route-user route))
-                            socks-wpos 0
-                            (fill-pointer socks-in) 0)
-                      (arm-io :write)
-                      (next-tick (lambda () (on-io :ok))))
+                      (begin-handshake
+                       (make-socks5-handshake host port
+                                              :remote-dns (route-remote-dns-p route)
+                                              :user (route-user route)
+                                              :password (route-password route))))
                      ((and (route-tls-p route) (null tls))
                       ;; https:// proxy: TLS to it before any octet of CONNECT or the request,
                       ;; verified against the proxy's host name (curl, urllib3; #53). The
@@ -1713,20 +1611,15 @@ reader never waits on a request that no longer runs.")
                             (async-request-tls-stream handle) tls
                             phase :proxy-tls-hs)
                       (arm-io :write)
-                      (next-tick (lambda () (on-io :ok))))
+                      (kick))
                      ((eq (route-form route) :connect)
-                      (setf phase :http-connect
-                            connect-step :write
-                            connect-out (build-connect-request-octets
-                                         host port
-                                         :proxy-authorization
-                                         (make-secret
-                                          (proxy-authorization-value
-                                           (route-user route) (route-password route))))
-                            connect-wpos 0
-                            (fill-pointer connect-in) 0)
-                      (arm-io :write)
-                      (next-tick (lambda () (on-io :ok))))
+                      (begin-handshake
+                       (make-connect-handshake
+                        host port
+                        :proxy-authorization (make-secret
+                                              (proxy-authorization-value
+                                               (route-user route) (route-password route)))
+                        :max-reply-octets (getf (%ss-limits st) :max-response-header-octets))))
                      (t (begin-origin-io))))
                  (do-tls-hs ()
                    (loop
@@ -1758,9 +1651,7 @@ reader never waits on a request that no longer runs.")
                         (return)))))
                  (arm-tls-want (want)
                    "Map TLS WANT_* to a single register-io direction (never :read-write)."
-                   (arm-io (ecase want
-                             (:want-read :read)
-                             (:want-write :write))))
+                   (arm-io (want-direction want)))
                  (do-write ()
                    "Write headers (+ optional body vector), or streamed body."
                    (loop
@@ -1822,9 +1713,7 @@ reader never waits on a request that no longer runs.")
                      (when read-paused-p
                        (return))
                      (multiple-value-bind (n want)
-                         (if tls
-                             (tls-read-octets tls recv-buf)
-                             (values (socket-recv-octets sock recv-buf) nil))
+                         (transport-read-octets tls sock recv-buf)
                        (cond
                          ((null n)
                           (when want (arm-tls-want want))
@@ -1891,9 +1780,8 @@ reader never waits on a request that no longer runs.")
                          (:connecting
                           (when (tcp-connect-finish sock)
                             (on-connected)))
-                         (:socks (do-socks))
+                         (:handshake (do-handshake))
                          (:proxy-tls-hs (do-tls-hs))
-                         (:http-connect (do-http-connect))
                          (:tls-hs (do-tls-hs))
                          (:h2 nil)
                          (:write (do-write))
@@ -1912,12 +1800,6 @@ reader never waits on a request that no longer runs.")
                            (fail (make-condition
                                   (if (or https tls) 'http-tls-error 'http-connection-error)
                                   :message (princ-to-string e))))))))
-              ;; RFC 9113 h2c prior-knowledge is P2 — fail before TCP.
-              (when (and (not https) (eq version-pref :http/2))
-                (error 'http-version-not-available
-                       :requested :http/2
-                       :negotiated nil
-                       :message "cleartext h2c not implemented"))
               (build-headers-and-body)
               (reset-parser)
               (with-event-backend (event-backend)
@@ -1936,5 +1818,7 @@ reader never waits on a request that no longer runs.")
                   (when (watchdog-tick)
                     (touch)
                     (arm-idle-watchdog (watchdog-tick)))
-                  (defer event-backend event-loop #'do-connect)))
+                  (when-let ((token (http-request-token request)))
+                      (%watch-token handle token #'abort-from-token))
+                    (defer event-backend event-loop #'start)))
               handle)))))))

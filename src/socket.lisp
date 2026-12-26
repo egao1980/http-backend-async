@@ -450,7 +450,8 @@ Returns NIL if connect still pending (spurious wakeup)."
   (defun %set-fd-nonblocking (fd nonblocking)
     (let ((flags (cffi:foreign-funcall "fcntl" :int fd :int +f-getfl+ :int)))
       (when (>= flags 0)
-        (cffi:foreign-funcall "fcntl" :int fd :int +f-setfl+
+        ;; the flags are a variadic argument: Apple arm64 passes those on the stack (#198)
+        (cffi:foreign-funcall-varargs "fcntl" (:int fd :int +f-setfl+)
                                       :int (if nonblocking
                                                (logior flags +o-nonblock+)
                                                (logandc2 flags +o-nonblock+))

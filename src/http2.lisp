@@ -14,39 +14,19 @@
 ;;; BACKEND-HTTP-VERSIONS for ASYNC-BACKEND is specialized in backend.lisp.
 
 (defvar *http2-loaded* nil
-  "T once http2/client loaded, :UNAVAILABLE once it could not be (not retried).")
-(defvar *h2-classes-ready* nil)
-
-(defun %http2-client-loaded-p (&optional (package :http2/client))
-  "True when http2/client's code is loaded (its CLIENT-STREAM class exists)."
-  (let* ((pkg (find-package package))
-         (sym (and pkg (find-symbol "CLIENT-STREAM" pkg))))
-    (and sym (find-class sym nil) t)))
-
+  "T once http-backend-async/http2 loaded (its file sets this), :UNAVAILABLE once
+   it could not be (not retried).")
 (defun ensure-http2 ()
-  "Load http2/client (soft) and define async stream classes. Returns T when available.
-
-   Load ASDF http2/client (secondary), not the umbrella http2 system.
-   CI :with is the registry package http2.
-
-   The HTTP2/CLIENT package alone does not mean the client is loaded: http2's
-   shared package file defines it, so http2/server (e.g. an H2 server in the
-   same image) creates it with no CLIENT-STREAM class."
-  (unless (and *http2-loaded*
-               (or (not (eq *http2-loaded* t)) *h2-classes-ready*))
-    ;; One thread loads and defines the classes; the others wait (#107).
-    (with-soft-load-lock ()
-      (unless *http2-loaded*
-        (setf *http2-loaded*
-              (if (or (%http2-client-loaded-p)
-                      (soft-load-system "http2/client"))
-                  t
-                  ;; a failed load is not retried on every request
-                  :unavailable)))
-      (when (and (eq *http2-loaded* t) (not *h2-classes-ready*))
-        (%ensure-h2-classes)
-        (setf *h2-classes-ready* t))))
-  (eq *http2-loaded* t))
+  "T when HTTP/2 is available: http-backend-async/http2, the code that calls the
+   http2 library, is loaded, now if need be. A failed load is not retried."
+  (or (eq *http2-loaded* t)
+      ;; One thread loads; the others wait (#107).
+      (with-soft-load-lock ()
+        (unless *http2-loaded*
+          (soft-load-system "http-backend-async/http2")
+          (unless *http2-loaded*
+            (setf *http2-loaded* :unavailable)))
+        (eq *http2-loaded* t))))
 
 (declaim (notinline ensure-http2))
 
@@ -59,6 +39,53 @@
    (if (and (eq (normalize-http-version version-pref) :auto) (not (ensure-http2)))
        :http/1.1
        version-pref)))
+
+;;; What this backend asks of the http2 library, on its connections and
+;;; streams. The methods are in http2-wire.lisp (http-backend-async/http2,
+;;; #184), with the classes ASYNC-H2-CLIENT-CONNECTION, ASYNC-H2-CLIENT-STREAM
+;;; and ASYNC-H2-STREAMING-CLIENT-STREAM; ENSURE-HTTP2 loads it.
+(defgeneric h2-frame-header-parser (connection)
+  (:documentation "The function that parses a frame header on CONNECTION."))
+
+(defgeneric %h2-connection-streams (connection)
+  (:documentation "The streams open on CONNECTION."))
+
+(defgeneric h2-connection-max-streams (connection)
+  (:documentation "The peer's SETTINGS_MAX_CONCURRENT_STREAMS; NIL: none announced."))
+
+(defgeneric h2-open-stream (connection fields end-stream)
+  (:documentation "Send FIELDS as the HEADERS of a new stream. → the stream."))
+
+(defgeneric h2-send-data-frame (stream octets end-stream)
+  (:documentation "Write one DATA frame."))
+
+(defgeneric h2-cancel-stream (stream)
+  (:documentation "RST_STREAM CANCEL and close STREAM."))
+
+(defgeneric %h2-write-window-update (stream nbytes)
+  (:documentation "Credit NBYTES on STREAM and its connection (RFC 9113 flow control)."))
+
+(defgeneric %h2-stream-window (stream)
+  (:documentation "Octets the peer lets us send on STREAM now: the smaller of the stream and
+connection windows, at least 0."))
+
+(defgeneric h2-stream-status (stream)
+  (:documentation "The response's :status, a string."))
+
+(defgeneric h2-stream-fields (stream)
+  (:documentation "The header fields received on STREAM so far, an alist."))
+
+(defgeneric h2-error-stream (condition)
+  (:documentation "The stream CONDITION is confined to, or NIL: the whole connection.")
+  (:method (condition)
+    (declare (ignore condition))
+    nil))
+
+(defgeneric %h2-condition-message (condition)
+  (:documentation "Text for CONDITION, met while HTTP/2 was in use.")
+  (:method (condition)
+    (or (ignore-errors (princ-to-string condition))
+        (format nil "~(~A~)" (type-of condition)))))
 
 (defclass async-h2-stream-hooks ()
   ((on-headers :initform nil :accessor h2-stream-on-headers)
@@ -73,19 +100,6 @@
             :documentation "Peer sent END_STREAM and ON-END ran."))
   (:documentation
    "Callbacks + trailer snapshot for H2 :want-stream (DATA as they arrive)."))
-
-(defun %h2-write-window-update (stream nbytes)
-  "Credit NBYTES on STREAM and its connection (RFC 9113 flow control)."
-  (when (plusp nbytes)
-    (let ((pkg (find-package :http2/core)))
-      (when pkg
-        (let ((write (find-symbol "WRITE-WINDOW-UPDATE-FRAME" pkg))
-              (conn-fn (find-symbol "GET-CONNECTION" pkg)))
-          (when (and write conn-fn)
-            (let ((conn (ignore-errors (funcall conn-fn stream))))
-              (when conn
-                (funcall write conn nbytes)
-                (funcall write stream nbytes)))))))))
 
 (defun %h2-streaming-apply-data (stream data start end)
   (let ((n (- end start)))
@@ -107,20 +121,20 @@
     n))
 
 (defun %h2-streaming-end-headers (stream)
-  (let ((get-headers (or (find-symbol "GET-HEADERS" :http2/core)
-                         (find-symbol "GET-HEADERS" :http2/client))))
-    (cond
-      ((h2-stream-headers-seen-p stream)
-       (when get-headers
-         (setf (h2-stream-trailers stream)
-               (ldiff (funcall get-headers stream)
-                      (h2-stream-header-snapshot stream)))))
-      (t
-       (setf (h2-stream-headers-seen-p stream) t)
-       (when get-headers
-         (setf (h2-stream-header-snapshot stream) (funcall get-headers stream)))
-       (when-let ((fn (h2-stream-on-headers stream)))
-         (funcall fn stream))))))
+  (cond
+    ((h2-stream-headers-seen-p stream)
+     (setf (h2-stream-trailers stream)
+           (ldiff (h2-stream-fields stream)
+                  (h2-stream-header-snapshot stream))))
+    (t
+     (setf (h2-stream-headers-seen-p stream) t
+           (h2-stream-header-snapshot stream) (h2-stream-fields stream))
+     (when-let ((fn (h2-stream-on-headers stream)))
+       (funcall fn stream)))))
+
+(define-condition h2-stream-finished ()
+  ((stream :initarg :stream :reader h2-stream-finished-stream))
+  (:documentation "Signaled to H2-PROCESS-PENDING: the peer ended STREAM."))
 
 (defun %h2-streaming-peer-ends (stream)
   (unless (h2-stream-headers-seen-p stream)
@@ -128,9 +142,7 @@
   (setf (h2-stream-ended-p stream) t)
   (when-let ((fn (h2-stream-on-end stream)))
     (funcall fn stream))
-  (let ((client-done (find-symbol "CLIENT-DONE" :http2/client)))
-    (when client-done
-      (signal client-done :result stream))))
+  (signal 'h2-stream-finished :stream stream))
 
 ;;; ASYNC-H2-CLIENT-CONNECTION is made at run time (its superclass is http2's
 ;;; VANILLA-CLIENT-CONNECTION, known only once http2/client loads). Its readers
@@ -142,81 +154,6 @@
 (defgeneric h2-connection-goaway-p (connection)
   (:documentation "True once the peer sent GOAWAY. Methods come from
    ASYNC-H2-CLIENT-CONNECTION."))
-
-(defun %ensure-h2-classes ()
-  "CLIENT-STREAM + header/body collectors — no utf8/gzip mixins (CE is ours).
-   Also define ASYNC-H2-CLIENT-CONNECTION to track RFC 8441 SETTINGS."
-  (let ((client-stream (find-symbol "CLIENT-STREAM" :http2/client))
-        (header-m (find-symbol "HEADER-COLLECTING-MIXIN" :http2/core))
-        (body-m (find-symbol "BODY-COLLECTING-MIXIN" :http2/core))
-        (peer-ends (find-symbol "PEER-ENDS-HTTP-STREAM" :http2/core))
-        (apply-data (find-symbol "APPLY-DATA-FRAME" :http2/core))
-        (process-end (find-symbol "PROCESS-END-HEADERS" :http2/core))
-        (client-done (find-symbol "CLIENT-DONE" :http2/client))
-        (vanilla (find-symbol "VANILLA-CLIENT-CONNECTION" :http2/client))
-        (set-peer (find-symbol "SET-PEER-SETTING" :http2/core))
-        ;; http2 2.1.x still exports the symbol but dropped the class; mixing
-        ;; in a forward-referenced class breaks the CPL at instantiation.
-        ;; FIND-CLASS also returns a FORWARD-REFERENCED-CLASS once something
-        ;; (e.g. a defsection docstring) has named it, so require a real one.
-        (multi (let ((sym (find-symbol "MULTI-PART-DATA-STREAM" :http2/core)))
-                 (and sym
-                      (let ((class (find-class sym nil)))
-                        (and class (typep class 'standard-class)))
-                      sym))))
-    (unless (and client-stream header-m body-m peer-ends client-done vanilla)
-      (error 'http-version-not-available
-             :requested :http/2
-             :message "http2 missing CLIENT-STREAM / mixins"))
-    (unless (find-class 'async-h2-client-stream nil)
-      (eval `(defclass async-h2-client-stream
-                 (,client-stream ,header-m ,body-m ,@(when multi `(,multi)))
-               ())))
-    (eval `(defmethod ,peer-ends ((stream async-h2-client-stream))
-             (signal ',client-done :result stream)))
-    (unless (find-class 'async-h2-streaming-client-stream nil)
-      (eval `(defclass async-h2-streaming-client-stream
-                 (,client-stream ,header-m async-h2-stream-hooks
-                  ,@(when multi `(,multi)))
-               ())))
-    (when apply-data
-      (eval `(defmethod ,apply-data ((stream async-h2-streaming-client-stream)
-                                     data start end)
-               (%h2-streaming-apply-data stream data start end))))
-    (when process-end
-      (eval `(defmethod ,process-end :after (connection (stream async-h2-streaming-client-stream))
-               (declare (ignore connection))
-               (%h2-streaming-end-headers stream))))
-    (eval `(defmethod ,peer-ends ((stream async-h2-streaming-client-stream))
-             (%h2-streaming-peer-ends stream)))
-    (unless (find-class 'async-h2-client-connection nil)
-      (eval `(defclass async-h2-client-connection (,vanilla)
-               ((enable-connect-protocol-p
-                 :initform nil
-                 :accessor h2-enable-connect-protocol-p)
-                ;; zellerin/http2 raises GO-AWAY from the frame reader and does
-                ;; not leave a queryable flag. DO-GOAWAY records it here so the
-                ;; pool can refuse the session.
-                (goaway-p
-                 :initform nil
-                 :accessor h2-connection-goaway-p))
-               (:documentation
-                "Client connection that records SETTINGS_ENABLE_CONNECT_PROTOCOL
-                 (RFC 8441) for future Extended CONNECT WebSocket, and whether
-                 the peer has sent GOAWAY."))))
-    (when set-peer
-      (eval `(defmethod ,set-peer ((connection async-h2-client-connection)
-                                   (name (eql :enable-connect-protocol))
-                                   value)
-               (setf (h2-enable-connect-protocol-p connection)
-                     (plusp value)))))
-    (let ((do-goaway (find-symbol "DO-GOAWAY" :http2/core)))
-      (when do-goaway
-        (eval `(defmethod ,do-goaway ((connection async-h2-client-connection)
-                                       error-code last-stream-id debug-data)
-                 (declare (ignore error-code last-stream-id debug-data))
-                 (setf (h2-connection-goaway-p connection) t)
-                 (call-next-method)))))))
 
 (defclass async-h2-pump-stream
     (trivial-gray-streams:fundamental-binary-input-stream
@@ -336,17 +273,7 @@
 
 (defun h2-session-enable-connect-protocol-p (session)
   "True if peer advertised SETTINGS_ENABLE_CONNECT_PROTOCOL=1 (RFC 8441)."
-  ;; The class exists only after %ENSURE-H2-CLASSES: look it up at run time,
-  ;; not as a type name the compiler must know.
-  (let ((conn (async-h2-session-connection session))
-        (class (find-class 'async-h2-client-connection nil)))
-    (and class
-         (typep conn class)
-         (h2-enable-connect-protocol-p conn))))
-
-(defun %h2-parse-frame-header-fn ()
-  "Function object for http2 PARSE-FRAME-HEADER (not the symbol)."
-  (symbol-function (find-symbol "PARSE-FRAME-HEADER" :http2/core)))
+  (h2-enable-connect-protocol-p (async-h2-session-connection session)))
 
 (defun make-async-h2-session (pump &key (stream-class 'async-h2-client-stream))
   "Create http2 client connection + incremental parse state over PUMP.
@@ -364,47 +291,25 @@
                              :stream-class stream-class)))
     (%make-async-h2-session :connection conn
                             :pump pump
-                            :parse-fn (%h2-parse-frame-header-fn)
+                            :parse-fn (h2-frame-header-parser conn)
                             :parse-need 9)))
-
-(defun make-async-h2-connection (pump)
-  "Deprecated alias — returns the http2 connection object only."
-  (async-h2-session-connection (make-async-h2-session pump)))
 
 (defun h2-connection-saw-goaway-p (connection)
   "T if CONNECTION recorded a peer GOAWAY during frame parse."
-  (and connection
-       (slot-exists-p connection 'goaway-p)
-       (slot-value connection 'goaway-p)))
-
-(defun %h2-connection-streams (connection)
-  "Streams still known to CONNECTION. Unknown layout → a non-empty placeholder
-   so the caller refuses to pool."
-  (let ((fn (or (find-symbol "GET-STREAMS" :http2/core)
-                (find-symbol "GET-STREAMS" :http2/client))))
-    (if (and fn (fboundp fn))
-        (funcall fn connection)
-        '(:unknown))))
+  (and connection (h2-connection-goaway-p connection)))
 
 (defun h2-write-data (session stream octets &key (end-stream nil))
   "Write DATA frames on STREAM (split at 16KiB). END-STREAM T → last frame."
   (declare (ignore session))
-  (let* ((write (find-symbol "WRITE-DATA-FRAME" :http2/core))
-         (payload (coerce (or octets #()) '(simple-array (unsigned-byte 8) (*))))
+  (let* ((payload (coerce (or octets #()) '(simple-array (unsigned-byte 8) (*))))
          (len (length payload))
          (max 16384))
-    (unless write
-      (error 'http-version-not-available
-             :requested :http/2
-             :message "http2 missing WRITE-DATA-FRAME"))
-    (cond
-      ((zerop len)
-       (funcall write stream payload :end-stream end-stream))
-      (t
-       (loop for i from 0 below len by max
-             for last = (>= (+ i max) len)
-             do (funcall write stream (subseq payload i (min (+ i max) len))
-                         :end-stream (and end-stream last)))))
+    (if (zerop len)
+        (h2-send-data-frame stream payload end-stream)
+        (loop for i from 0 below len by max
+              for last = (>= (+ i max) len)
+              do (h2-send-data-frame stream (subseq payload i (min (+ i max) len))
+                                     (and end-stream last))))
     stream))
 
 (defun %h2-body-headers (headers body end-stream)
@@ -421,16 +326,13 @@
    RFC 9113 §3.4 — may be called immediately after the client preface (no need
    to wait for peer SETTINGS). END-STREAM NIL keeps the stream open for later
    H2-WRITE-DATA (streaming / duplex uploads)."
-  (%check-request-head method (%request-target uri) headers :pseudo-headers-p t)
+  (check-request-head method (%request-target uri) headers :pseudo-headers-p t)
   (let* ((connection (async-h2-session-connection session))
          (fields (%http2-headers-for-lib
                   (make-http2-request-headers method uri
                                               (%h2-body-headers headers body end-stream))))
-         (open (find-symbol "OPEN-HTTP2-STREAM" :http2/core))
          (no-body (or (null body) (zerop (length body))))
-         (stream (funcall open connection fields
-                          :end-stream (and end-stream no-body)
-                          :end-headers t)))
+         (stream (h2-open-stream connection fields (and end-stream no-body))))
     (when (not no-body)
       (h2-write-data session stream body :end-stream end-stream))
     stream))
@@ -442,20 +344,12 @@
    (safe for nonblocking TLS fills)."
   (let ((done nil)
         (result nil)
-        (client-done (find-symbol "CLIENT-DONE" :http2/client))
-        (get-result (or (find-symbol "GET-RESULT" :http2/client)
-                        (find-symbol "GET-RESULT" :http2/core)))
-        (result-slot (find-symbol "RESULT" :http2/client))
         (conn (async-h2-session-connection session))
         (pump (async-h2-session-pump session)))
-    (handler-bind ((condition
+    (handler-bind ((h2-stream-finished
                      (lambda (c)
-                       (when (and client-done (typep c client-done))
-                         (setf done t
-                               result (cond
-                                        (get-result (funcall get-result c))
-                                        (result-slot (slot-value c result-slot))
-                                        (t nil)))))))
+                       (setf done t
+                             result (h2-stream-finished-stream c)))))
       (loop
         (let* ((need (or (async-h2-session-parse-need session) 0))
                (avail (- (fill-pointer (h2-pump-in pump))
@@ -508,30 +402,12 @@
         (serious-condition ()
           nil)))))
 
-(defun h2-stream-to-http-parts (h2-stream)
-  "Return (values status headers-ht body-octets) from a finished h2 stream."
-  (let* ((get-status (find-symbol "GET-STATUS" :http2/client))
-         (get-headers (or (find-symbol "GET-HEADERS" :http2/core)
-                          (find-symbol "GET-HEADERS" :http2/client)))
-         (get-body (find-symbol "GET-BODY" :http2/core))
-         (status (parse-integer (funcall get-status h2-stream)))
-         (hdrs (%h2-headers-table
-                (%h2-headers-alist (funcall get-headers h2-stream))))
-         (body (or (funcall get-body h2-stream) (make-array 0 :element-type '(unsigned-byte 8)))))
-    (values status hdrs
-            (if (typep body '(vector (unsigned-byte 8)))
-                body
-                (encoding-protocol:encode-to-octets (princ-to-string body) :encoding :utf-8)))))
-
 (defun h2-streaming-status-headers (h2-stream)
   "→ (values status headers-ht) from the first HEADERS block (not trailers)."
-  (let* ((get-status (find-symbol "GET-STATUS" :http2/client))
-         (pairs (or (h2-stream-header-snapshot h2-stream)
-                    (let ((get-headers (or (find-symbol "GET-HEADERS" :http2/core)
-                                           (find-symbol "GET-HEADERS" :http2/client))))
-                      (when get-headers (funcall get-headers h2-stream))))))
-    (values (parse-integer (funcall get-status h2-stream))
-            (%h2-headers-table (%h2-headers-alist pairs)))))
+  (values (parse-integer (h2-stream-status h2-stream))
+          (%h2-headers-table
+           (%h2-headers-alist (or (h2-stream-header-snapshot h2-stream)
+                                  (h2-stream-fields h2-stream))))))
 
 (defun h2-streaming-trailers-table (h2-stream)
   "EQUAL hash-table of trailer fields, or NIL when none."

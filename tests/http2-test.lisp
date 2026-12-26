@@ -2,16 +2,14 @@
 
 (in-package #:http-backend-async/tests)
 
-(deftest http2-cleartext-forced-signals
-  (testing "forced :http/2 on http:// is not available (no h2c yet)"
-    (with-async-test (eb el backend)
-      (declare (ignore eb el))
-      (let* ((client (make-http-client backend :http-version :http/2))
-             (req (make-http-request :url "http://example.test/"
-                                     :http-version :http/2)))
-        ;; Fail before TCP when cleartext + forced :http/2 (no h2c yet).
-        (ok (signals (send backend client req)
-                     'http-version-not-available))))))
+(deftest http2-cleartext-through-an-http-proxy-signals
+  "An HTTP proxy takes an http:// request in absolute-form: no h2c through it."
+  (with-async-test (eb el backend)
+    (declare (ignore eb el))
+    (let ((client (make-http-client backend :http-version :http/2
+                                            :proxy "http://127.0.0.1:9"))
+          (req (make-http-request :url "http://example.test/")))
+      (ok (signals (send backend client req) 'http-version-not-available)))))
 
 (deftest http2-alpn-helpers
   (ok (equal '("h2" "http/1.1") (alpn-protocols-for-version :auto)))
@@ -30,39 +28,42 @@
   (when (http-backend-async::ensure-http2)
     (ok (equal '("h2" "http/1.1") (http-backend-async::alpn-offer :auto)))))
 
-(deftest http2-client-package-alone-is-not-loaded
-  "http2/server creates the HTTP2/CLIENT package (shared package file) without
-   loading the client: ENSURE-HTTP2 must still load http2/client (ws-parity#8)."
-  (let ((pkg (make-package (symbol-name (gensym "FAKE-HTTP2-CLIENT-")) :use nil)))
-    (unwind-protect
-         (progn
-           (ok (not (http-backend-async::%http2-client-loaded-p pkg))
-               "package with no CLIENT-STREAM symbol")
-           (intern "CLIENT-STREAM" pkg)
-           (ok (not (http-backend-async::%http2-client-loaded-p pkg))
-               "CLIENT-STREAM symbol but no class"))
-      (delete-package pkg)))
-  (ok (not (http-backend-async::%http2-client-loaded-p
-            (symbol-name (gensym "NO-SUCH-PACKAGE-"))))))
+(deftest http2-and-fast-websocket-stay-optional
+  "#184: the main system loads without them; one system each holds the code that
+   calls them."
+  (flet ((needs (system) (asdf:system-depends-on (asdf:find-system system))))
+    (ok (notany (lambda (d) (member d '("http2" "http2/client" "fast-websocket") :test #'equal))
+                (needs "http-backend-async")))
+    (ok (member "http2/client" (needs "http-backend-async/http2") :test #'equal))
+    (ok (member "fast-websocket" (needs "http-backend-async/ws") :test #'equal))))
+
+(defclass fake-h2-stream (async-h2-stream-hooks)
+  ((credited :initform 0 :accessor credited))
+  (:documentation "A stream that counts the window credit it is given."))
+
+(defmethod http-backend-async::%h2-write-window-update ((stream fake-h2-stream) nbytes)
+  (incf (credited stream) nbytes))
 
 (deftest http2-streaming-hooks-feed-data
-  (let* ((s (make-instance 'async-h2-stream-hooks))
+  (let* ((s (make-instance 'fake-h2-stream))
          (got nil))
     (setf (http-backend-async:h2-stream-on-data s)
           (lambda (data start end)
             (setf got (subseq data start end))))
     (http-backend-async::%h2-streaming-apply-data s #(10 20 30 40) 1 3)
     (ok (equalp #(20 30) got))
+    (ok (= 2 (credited s)))
     (ok (zerop (http-backend-async:h2-stream-pending-window s)))))
 
 (deftest http2-streaming-hooks-hold-window
-  (let ((s (make-instance 'async-h2-stream-hooks)))
+  (let ((s (make-instance 'fake-h2-stream)))
     (setf (http-backend-async:h2-stream-hold-window-p s) t)
     (http-backend-async::%h2-streaming-apply-data s #(1 2 3) 0 3)
     (ok (= 3 (http-backend-async:h2-stream-pending-window s)))
     (http-backend-async:h2-stream-release-window s)
     (ok (zerop (http-backend-async:h2-stream-pending-window s)))
-    (ok (not (http-backend-async:h2-stream-hold-window-p s)))))
+    (ok (not (http-backend-async:h2-stream-hold-window-p s)))
+    (ok (= 3 (credited s)))))
 
 (deftest http2-buf-append
   (let ((buf (make-array 0 :element-type '(unsigned-byte 8)

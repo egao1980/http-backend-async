@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.8.2"
+  :version "0.9.0"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -57,6 +57,7 @@
                (:file "route")
                (:file "tls")
                (:file "h2-mux")
+               (:file "tunnel")
                (:file "backend")
                (:file "io-group")
                (:file "websocket")
@@ -71,7 +72,25 @@
   :description "http-backend-async with HTTP/2 (http2/client) and RFC 8441 WebSocket (fast-websocket) loaded"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ("http-backend-async" "http2/client" "fast-websocket"))
+  :depends-on ("http-backend-async/http2" "http-backend-async/ws"))
+
+;; The code that calls the optional libraries, one system for each (#184).
+;; ENSURE-HTTP2 / ENSURE-FAST-WEBSOCKET soft-load them. Needs http2 2.2.8.
+(defsystem "http-backend-async/http2"
+  :description "HTTP/2 for http-backend-async, on http2/client"
+  :author "Nikolai Matiushev"
+  :license "MIT"
+  :depends-on ("http-backend-async" "http2/client")
+  :pathname "src"
+  :components ((:file "http2-wire")))
+
+(defsystem "http-backend-async/ws"
+  :description "RFC 8441 WebSocket for http-backend-async, on fast-websocket"
+  :author "Nikolai Matiushev"
+  :license "MIT"
+  :depends-on ("http-backend-async/http2" "fast-websocket")
+  :pathname "src"
+  :components ((:file "websocket-wire")))
 
 (defsystem "http-backend-async/tests"
   :depends-on ("http-backend-async" "event-protocol/promises" (:version "rove" "0.15.1")
@@ -126,6 +145,9 @@
                (:file "request-head-test")
                (:file "response-limits-test")
                (:file "websocket-data-test")
+               (:file "tunnel-test")
+               (:file "cancel-token-test")
+               (:file "h2c-test")
                (:file "image-dump-test")
                (:file "live-test"))
   :perform (test-op (o c)

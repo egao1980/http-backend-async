@@ -10,11 +10,17 @@
 (defvar *fast-websocket-loaded* nil)
 
 (defun ensure-fast-websocket ()
+  "True when http-backend-async/ws, the code that calls fast-websocket, is loaded,
+   now if need be."
   (or *fast-websocket-loaded*
       (with-soft-load-lock ()
         (or *fast-websocket-loaded*
             (setf *fast-websocket-loaded*
-                  (soft-load-system "fast-websocket"))))))
+                  (soft-load-system "http-backend-async/ws"))))))
+
+;; websocket-wire.lisp (http-backend-async/ws); callers go through
+;; ENSURE-FAST-WEBSOCKET first.
+(declaim (ftype function %compose-ws-frame %make-ws-frame-parser))
 
 (defmethod backend-ws-transports ((backend async-backend))
   "RFC 8441 Extended CONNECT when http2/client + fast-websocket load."
@@ -35,42 +41,6 @@
             :accessor h2-ws-payload)
    (got-headers-p :initform nil :accessor h2-ws-got-headers-p)
    (peer-ended-p :initform nil :accessor h2-ws-peer-ended-p)))
-
-(defun %ensure-h2-ws-stream-class ()
-  "CLIENT-STREAM that queues DATA for RFC 6455 parsing."
-  (with-soft-load-lock ()
-    (%ensure-h2-ws-stream-class-1)))
-
-(defun %ensure-h2-ws-stream-class-1 ()
-  (ensure-http2)
-  (let ((client-stream (find-symbol "CLIENT-STREAM" :http2/client))
-        (header-m (find-symbol "HEADER-COLLECTING-MIXIN" :http2/core))
-        (apply-data (find-symbol "APPLY-DATA-FRAME" :http2/core))
-        (peer-ends (find-symbol "PEER-ENDS-HTTP-STREAM" :http2/core))
-        (process-end (find-symbol "PROCESS-END-HEADERS" :http2/core)))
-    (unless (and client-stream header-m apply-data)
-      (error 'ws-transport-not-available
-             :requested :http/2
-             :message "http2 missing CLIENT-STREAM / APPLY-DATA-FRAME"))
-    (unless (find-class 'async-h2-ws-stream nil)
-      (eval `(defclass async-h2-ws-stream
-                 (,client-stream ,header-m async-h2-ws-payload-mixin)
-               ())))
-    (eval `(defmethod ,apply-data ((stream async-h2-ws-stream) data start end)
-             (loop for i from start below end
-                   do (vector-push-extend (aref data i) (h2-ws-payload stream)))
-             ;; Credit the octets back at once (#152): without WINDOW_UPDATE the
-             ;; peer stopped after 64 KiB. The payload is bounded by
-             ;; *WS-MAX-MESSAGE-OCTETS* instead.
-             (%h2-write-window-update stream (- end start))))
-    (when process-end
-      (eval `(defmethod ,process-end :after ((connection t) (stream async-h2-ws-stream))
-               (declare (ignore connection))
-               (setf (h2-ws-got-headers-p stream) t))))
-    (when peer-ends
-      (eval `(defmethod ,peer-ends :after ((stream async-h2-ws-stream))
-               (setf (h2-ws-peer-ended-p stream) t))))
-    t))
 
 (defvar *ws-max-message-octets* (* 64 1024 1024)
   "The most octets one WebSocket message may take, its fragments together
@@ -124,16 +94,6 @@
            :reader async-ws-in-buf
            :documentation "Inbound octets short of a whole frame (%WS-FRAME-SIZE).")))
 
-(defun %fw-sym (name)
-  (or (find-symbol name :fast-websocket)
-      (error "fast-websocket symbol ~a missing" name)))
-
-(defun %h2-sym (name &rest packages)
-  (or (loop for p in packages
-            for s = (and (find-package p) (find-symbol name p))
-            when s return s)
-      (error "http2 symbol ~a not found in ~a" name packages)))
-
 (defun %async-ws-fire (conn event &rest args)
   (let ((fn (gethash event (async-ws-handlers conn))))
     (when fn (ignore-errors (apply fn args)))))
@@ -152,19 +112,10 @@
    %ASYNC-WS-FEED-PENDING writes it as DATA frames while the peer's window
    allows, in order."
   (ensure-fast-websocket)
-  (let ((frame (funcall (symbol-function (%fw-sym "COMPOSE-FRAME"))
-                        data :type type :code code :masking t)))
+  (let ((frame (%compose-ws-frame data type code)))
     (setf (async-ws-pending conn)
           (nconc (async-ws-pending conn) (list (cons frame 0))))
     frame))
-
-(defun %h2-stream-window (stream)
-  "The peer's HTTP/2 send window for STREAM: the smaller of the stream and
-connection windows (0 when the peer has not credited any octets)."
-  (let ((available (find-symbol "AVAILABLE-WINDOW-SIZE" :http2/core)))
-    (if (and available (fboundp available))
-        (max 0 (funcall available stream))
-        most-positive-fixnum)))
 
 (defun %async-ws-feed-pending (conn)
   "Move CONN's queued WebSocket frames into the HTTP/2 pump as DATA frames of
@@ -239,14 +190,9 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
    thread, inside %ASYNC-WS-DRAIN-PAYLOAD: frames it queues (Pong, the Close
    echo) go out with the next %ASYNC-WS-SERVICE-OUT."
   (ensure-fast-websocket)
-  (let* ((make-ws (symbol-function (%fw-sym "MAKE-WS")))
-         (make-parser (symbol-function (%fw-sym "MAKE-PARSER")))
-         (ws (funcall make-ws))
-         (max (async-ws-max-message-octets conn)))
+  (let* ((max (async-ws-max-message-octets conn)))
     (setf (async-ws-parser conn)
-          (apply make-parser ws
-                 :require-masking nil
-                 :message-callback
+          (apply #'%make-ws-frame-parser :message-callback
                  (lambda (msg)
                    (setf (async-ws-message-octets conn) 0)
                    (unless (async-ws-close-received-p conn)
@@ -320,11 +266,6 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
        (setf (async-ws-io-dir conn) direction
              (async-ws-io-handle conn)
              (register-io eb el fd direction on-io))))))
-
-(defun %async-ws-arm-tls-want (conn want on-io)
-  (%async-ws-arm-io conn
-                    (ecase want (:want-read :read) (:want-write :write))
-                    on-io))
 
 (defun %async-ws-write-octets (conn octets from to)
   (multiple-value-bind (n want)
@@ -454,29 +395,31 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
 ;;; connect-async — primary path
 ;;; ---------------------------------------------------------------------------
 
+(defun %refuse-connect (error-callback type &rest initargs)
+  "Hand ERROR-CALLBACK a condition of TYPE, or signal it without one. → NIL."
+  (let ((e (apply #'make-condition type initargs)))
+    (if error-callback (funcall error-callback e) (error e))
+    nil))
+
 (defmethod connect-async ((backend async-backend) client url
                           &key transport callback error-callback)
   (let ((resolved (resolve-ws-transport backend client :transport transport)))
     (unless (eq resolved :http/2)
-      (let ((e (make-condition 'ws-transport-not-available
-                               :requested (or transport (ws-client-transport client))
-                               :negotiated resolved
-                               :message "async-backend only speaks RFC 8441 Extended CONNECT (:http/2)")))
-        (if error-callback (funcall error-callback e) (error e))
-        (return-from connect-async nil)))
+      (return-from connect-async
+        (%refuse-connect error-callback 'ws-transport-not-available
+                         :requested (or transport (ws-client-transport client))
+                         :negotiated resolved
+                         :message "async-backend only speaks RFC 8441 Extended CONNECT (:http/2)")))
     (unless (and (ensure-http2) (ensure-fast-websocket))
-      (let ((e (make-condition 'ws-transport-not-available
-                               :requested :http/2
-                               :message "http2/client or fast-websocket not loadable")))
-        (if error-callback (funcall error-callback e) (error e))
-        (return-from connect-async nil)))
+      (return-from connect-async
+        (%refuse-connect error-callback 'ws-transport-not-available
+                         :requested :http/2
+                         :message "http2/client or fast-websocket not loadable")))
     (when (ws-client-proxy client)
-      (let ((e (make-condition 'http-protocol:unsupported-operation
-                               :operation :proxy
-                               :message "async Extended CONNECT proxy is P2")))
-        (if error-callback (funcall error-callback e) (error e))
-        (return-from connect-async nil)))
-    (%ensure-h2-ws-stream-class)
+      (return-from connect-async
+        (%refuse-connect error-callback 'http-protocol:unsupported-operation
+                         :operation :proxy
+                         :message "async Extended CONNECT proxy is P2")))
     (multiple-value-bind (host port uri) (%ws-url-parts url)
       (multiple-value-bind (event-backend event-loop) (%ensure-event-context)
         (let* ((cb (or callback (lambda (c) (declare (ignore c)))))
@@ -512,11 +455,11 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                (protocols (ws-client-protocols client)))
           ;; CR/LF in a handshake header or subprotocol (#151): refused before dialling.
           (handler-case
-              (%check-request-head :connect (%request-target uri)
-                                   (append client-headers
-                                           (mapcar (lambda (p) (cons "sec-websocket-protocol" p))
-                                                   protocols))
-                                   :pseudo-headers-p t)
+              (check-request-head :connect (%request-target uri)
+                                  (append client-headers
+                                          (mapcar (lambda (p) (cons "sec-websocket-protocol" p))
+                                                  protocols))
+                                  :pseudo-headers-p t)
             (http-protocol-error (e)
               (if error-callback (funcall error-callback e) (error e))
               (return-from connect-async nil)))
@@ -527,35 +470,18 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                             (h2-session (async-ws-h2-session conn))
                             (h2-stream (async-ws-h2-stream conn))
                             (phase (async-ws-phase conn))
-                            (io-handle (async-ws-io-handle conn))
-                            (io-dir (async-ws-io-dir conn))
                             (out (async-ws-out conn))
                             (out-pos (async-ws-out-pos conn)))
             (labels
                 ((next-tick (fn)
                    (sleep* event-backend event-loop 0 :callback fn))
                  (arm-io (direction)
-                   (unless fd
-                     (error 'ws-protocol:ws-connection-error
-                            :message "arm-io before connect"))
-                   (when finished-p (return-from arm-io nil))
-                   (cond
-                     ((and io-handle (eq io-dir direction)) nil)
-                     (io-handle
-                      (update-io event-backend io-handle direction)
-                      (setf io-dir direction))
-                     (t
-                      (setf io-dir direction
-                            io-handle (register-io event-backend event-loop fd
-                                                   direction #'on-io)))))
+                   (unless finished-p
+                     (%async-ws-arm-io conn direction #'on-io)))
                  (arm-tls-want (want)
-                   (arm-io (ecase want
-                             (:want-read :read)
-                             (:want-write :write))))
+                   (arm-io (want-direction want)))
                  (stop-io-and-timer ()
-                   (when io-handle
-                     (ignore-errors (cancel event-backend io-handle))
-                     (setf io-handle nil io-dir nil))
+                   (%async-ws-stop-io conn)
                    (when timer
                      (ignore-errors (cancel event-backend timer))
                      (setf timer nil)))
@@ -567,29 +493,13 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                      (ignore-errors (close-socket sock))
                      (handler-case (funcall eb-cb condition)
                        (error (e) (warn "ws error-callback failed: ~A" e)))))
-                 (write-octets (octets from to)
-                   (multiple-value-bind (n want)
-                       (tls-write-octets tls octets from to)
-                     (cond
-                       ((null n) (values from nil want))
-                       ((zerop n) (values from nil nil))
-                       (t
-                        (let ((pos (+ from n)))
-                          (values pos (>= pos to) nil))))))
                  (flush-out ()
-                   (loop
-                     (when (or (null out) (>= out-pos (length out)))
-                       (setf out nil out-pos 0)
-                       (when (h2-pump-pending-out-p h2-pump)
-                         (setf out (h2-pump-take-out h2-pump) out-pos 0))
-                       (unless out (return t)))
-                     (multiple-value-bind (pos done want)
-                         (write-octets out out-pos (length out))
-                       (setf out-pos pos)
-                       (cond
-                         (want (arm-tls-want want) (return nil))
-                         ((not done) (return nil))
-                         (t (setf out nil out-pos 0))))))
+                   "T once all is written; NIL while the socket or TLS holds it up."
+                   (let ((state (%async-ws-flush-out conn)))
+                     (case state
+                       (:drained t)
+                       (:blocked nil)
+                       (t (arm-tls-want state) nil))))
                  (deliver-open ()
                    (unless finished-p
                      (setf finished-p t)
@@ -603,10 +513,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                      (setf phase :ws-open)
                      (%async-ws-install-parser conn)
                      ;; Re-arm with connection steady-state callback.
-                     (when io-handle
-                       (ignore-errors (cancel event-backend io-handle))
-                       (setf io-handle nil
-                             io-dir nil))
+                     (%async-ws-stop-io conn)
                      (%async-ws-arm-io conn :read
                                        (%async-ws-io-callback conn))
                      (%async-ws-fire conn :open)
@@ -616,6 +523,8 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                        (next-tick (lambda () (%async-ws-on-io c :ok))))
                      (handler-case (funcall cb conn)
                        (error (e) (warn "ws callback failed: ~A" e)))))
+                 (kick ()
+                   (next-tick (lambda () (on-io :ok))))
                  (begin-h2 ()
                    (setf h2-pump (make-instance 'async-h2-pump-stream)
                          h2-session (make-async-h2-session
@@ -624,25 +533,23 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                          out-pos 0
                          phase :h2-settings)
                    (arm-io :write)
-                   (next-tick (lambda () (on-io :ok))))
+                   (kick))
                  (open-connect ()
                    (setf h2-stream
-                         (let* ((connection (async-h2-session-connection h2-session))
-                                (open (%h2-sym "OPEN-HTTP2-STREAM" :http2/core))
-                                (fields (%http2-headers-for-lib
-                                         (make-extended-connect-ws-headers
-                                          uri
-                                          :headers client-headers
-                                          :protocols protocols))))
-                           (funcall open connection fields
-                                    :end-stream nil :end-headers t))
+                         (h2-open-stream (async-h2-session-connection h2-session)
+                                         (%http2-headers-for-lib
+                                          (make-extended-connect-ws-headers
+                                           uri
+                                           :headers client-headers
+                                           :protocols protocols))
+                                         nil)
                          out (or (and (h2-pump-pending-out-p h2-pump)
                                       (h2-pump-take-out h2-pump))
                                  out)
                          out-pos 0
                          phase :h2-connect-write)
                    (arm-io :write)
-                   (next-tick (lambda () (on-io :ok))))
+                   (kick))
                  (do-tls-hs ()
                    (loop
                      (ecase (tls-handshake-step tls)
@@ -700,8 +607,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                  (do-h2-connect-read ()
                    (loop
                      (when (and h2-stream (h2-ws-got-headers-p h2-stream))
-                       (let* ((get-status (%h2-sym "GET-STATUS" :http2/client :http2/core))
-                              (status-s (funcall get-status h2-stream))
+                       (let* ((status-s (h2-stream-status h2-stream))
                               (status (ignore-errors
                                         (parse-integer (princ-to-string status-s)))))
                          (unless (and status (<= 200 status 299))
@@ -746,68 +652,56 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                                                :context tls-context)
                          phase :tls-hs)
                    (arm-io :write)
-                   (next-tick (lambda () (on-io :ok))))
+                   (kick))
                  (do-connect ()
-                   (handler-case
-                       (multiple-value-bind (usock status)
-                           (tcp-connect-nb host port
-                                           :timeout 30.0
-                                           :on-async
-                                           (lambda (usock condition)
-                                             ;; Worker thread (no nonblocking connect
-                                             ;; on this Lisp, #139): hop onto the loop.
-                                             (let ((thunk
-                                                     (lambda ()
-                                                       (cond
-                                                         (finished-p (close-socket usock))
-                                                         (condition
-                                                          (fail (make-condition
-                                                                 'ws-protocol:ws-connection-error
-                                                                 :message (princ-to-string condition))))
-                                                         (t (adopt-socket usock :connected))))))
-                                               (handler-case
-                                                   (event-protocol:wake-call event-backend event-loop thunk)
-                                                 (event-protocol:unsupported-operation ()
-                                                   (defer event-backend event-loop thunk)
-                                                   (ignore-errors (wake event-backend event-loop)))))))
-                         (setf phase :connecting)
-                         (unless (eq status :async)
-                           (adopt-socket usock status)))
-                     (error (e)
-                       (fail (make-condition 'ws-protocol:ws-connection-error
-                                             :message (princ-to-string e))))))
+                   (failing-as (fail ws-protocol:ws-connection-error)
+                     (multiple-value-bind (usock status)
+                         (tcp-connect-nb host port
+                                         :timeout 30.0
+                                         :on-async
+                                         (lambda (usock condition)
+                                           ;; Worker thread (no nonblocking connect
+                                           ;; on this Lisp, #139): hop onto the loop.
+                                           (let ((thunk
+                                                   (lambda ()
+                                                     (cond
+                                                       (finished-p (close-socket usock))
+                                                       (condition
+                                                        (fail (make-condition
+                                                               'ws-protocol:ws-connection-error
+                                                               :message (princ-to-string condition))))
+                                                       (t (adopt-socket usock :connected))))))
+                                             (handler-case
+                                                 (event-protocol:wake-call event-backend event-loop thunk)
+                                               (event-protocol:unsupported-operation ()
+                                                 (defer event-backend event-loop thunk)
+                                                 (ignore-errors (wake event-backend event-loop)))))))
+                       (setf phase :connecting)
+                       (unless (eq status :async)
+                         (adopt-socket usock status)))))
                  (adopt-socket (usock status)
-                   (handler-case
-                       (progn
-                         (setf sock usock
-                               fd (socket-fd sock)
-                               phase :connecting)
-                         (ecase status
-                           (:connected (on-connected))
-                           (:pending (arm-io :write))))
-                     (error (e)
-                       (fail (make-condition 'ws-protocol:ws-connection-error
-                                             :message (princ-to-string e))))))
+                   (failing-as (fail ws-protocol:ws-connection-error)
+                     (setf sock usock
+                           fd (socket-fd sock)
+                           phase :connecting)
+                     (ecase status
+                       (:connected (on-connected))
+                       (:pending (arm-io :write)))))
                  (on-io (status &optional code)
                    (when finished-p (return-from on-io nil))
                    (when (eq status :error)
                      (return-from on-io
                        (fail (make-condition 'ws-protocol:ws-connection-error
                                              :message (poll-error-message code)))))
-                   (handler-case
-                       (ecase phase
-                         (:connecting
-                          (when (tcp-connect-finish sock)
-                            (on-connected)))
-                         (:tls-hs (do-tls-hs))
-                         (:h2-settings (do-h2-settings))
-                         (:h2-connect-write (do-h2-connect-write))
-                         (:h2-connect-read (do-h2-connect-read)))
-                     (ws-protocol:ws-error (e) (fail e))
-                     (http-error (e) (fail e))
-                     (error (e)
-                       (fail (make-condition 'ws-protocol:ws-connection-error
-                                             :message (princ-to-string e)))))))
+                   (failing-as (fail ws-protocol:ws-connection-error ws-protocol:ws-error http-error)
+                     (ecase phase
+                       (:connecting
+                        (when (tcp-connect-finish sock)
+                          (on-connected)))
+                       (:tls-hs (do-tls-hs))
+                       (:h2-settings (do-h2-settings))
+                       (:h2-connect-write (do-h2-connect-write))
+                       (:h2-connect-read (do-h2-connect-read))))))
               (with-event-backend (event-backend)
                 (with-event-loop-var (event-loop)
                   (setf timer
@@ -930,7 +824,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
   ;; load on this thread, not on the I/O thread (#107)
   (ensure-http2)
   (ensure-fast-websocket)
-  (ignore-errors (%ensure-h2-ws-stream-class)) ; connect-async reports a missing one
+  ; connect-async reports a missing one
   (let ((worker (%group-take-worker group))
         (cell (%make-await)))
     (multiple-value-bind (syms vals) (%capture-specials)
