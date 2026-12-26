@@ -53,6 +53,29 @@ answers T. → NIL when connected, else the condition."
           (ignore-errors (usocket:socket-close usock))))
     (error (e) e)))
 
+;;; #198: F_SETFL's flags are a variadic argument; passed as a fixed one, Apple
+;;; arm64 set the mode from an unrelated value.
+#-(or windows win32)
+(deftest test-nonblocking-mode-reads-back
+  (if (socket-fd-supported-p)
+      (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :element-type '(unsigned-byte 8)))
+             (usock (usocket:socket-connect "127.0.0.1" (usocket:get-local-port listener)
+                                            :element-type '(unsigned-byte 8))))
+        (unwind-protect
+             (flet ((flags ()
+                      ;; 3: F_GETFL
+                      (cffi:foreign-funcall "fcntl" :int (http-backend-async::socket-fd usock)
+                                                    :int 3 :int)))
+               (let ((o-nonblock #+linux #x800 #-linux 4)
+                     (before (flags)))
+                 (http-backend-async::set-socket-nonblocking usock t)
+                 (ok (= (logior before o-nonblock) (flags)) "on, the other flags kept")
+                 (http-backend-async::set-socket-nonblocking usock nil)
+                 (ok (= (logandc2 before o-nonblock) (flags)) "off again")))
+          (usocket:socket-close usock)
+          (usocket:socket-close listener)))
+      (skip "no socket descriptor in this Lisp")))
+
 (deftest test-nb-connect-under-gc-load
   ;; 8 threads x 200 nonblocking connects while another thread conses: on
   ;; Windows some connects failed with "Socket error in connect: 0" (#141).
