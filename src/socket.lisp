@@ -53,6 +53,21 @@ CCL), so look the package up first."
 
 (defun tcp-connect (host port &key timeout)
   "Blocking TCP connect → STREAM-USOCKET. Fallback when NB connect unavailable."
+  #+miser
+  (handler-case
+      (miser-socket:tcp-connect host port
+                                :element-type nil
+                                :timeout timeout)
+    (miser-socket:name-resolution-error (e)
+      (error 'http-connection-error
+             :message (format nil "DNS failed for ~A: ~A" host (%condition-text e))))
+    (miser-socket:socket-timeout-error (e)
+      (error 'http-timeout-error
+             :message (format nil "connect timed out: ~A" (%condition-text e))))
+    (miser-socket:socket-error (e)
+      (error 'http-connection-error
+             :message (format nil "connect ~A:~A failed: ~A" host port (%condition-text e)))))
+  #-miser
   (handler-case
       (apply #'usocket:socket-connect
              host port
@@ -78,7 +93,10 @@ CCL), so look the package up first."
       "poll failed on the socket"))
 
 (defun %impl-socket (usock)
-  (usocket:socket usock))
+  #+miser (if (miser-socket:tcp-socket-p usock)
+              usock
+              (usocket:socket usock))
+  #-miser (usocket:socket usock))
 
 (defvar *socket-fd-readers*
   '((:sb-bsd-sockets "SOCKET-FILE-DESCRIPTOR") ; SBCL, ECL
@@ -88,14 +106,18 @@ CCL), so look the package up first."
   "(package function-name) of each socket → OS descriptor reader SOCKET-FD
    tries, in order. ABCL has none (#65).")
 
-(defvar *socket-fd-holders*
-  '((:miser-socket "ACQUIRE-SOCKET-DESCRIPTOR" "RELEASE-SOCKET-DESCRIPTOR")) ; Miser (#166)
-  "(package acquire-name release-name) of each Lisp whose descriptor must be
-   held while in use: SOCKET-FD acquires it once per socket and CLOSE-SOCKET
-   releases it after the close, so the OS cannot reuse it while libuv polls.")
+(defvar *socket-fd-detachers*
+  '((:miser-socket "DETACH-SOCKET-DESCRIPTOR" nil)) ; Miser (coalton-lang/miser#73)
+  "(package detach-name close-name) of each Lisp that hands its socket
+   descriptor to the caller: SOCKET-FD detaches it once per socket and
+   CLOSE-SOCKET closes it, so the OS cannot reuse it while libuv polls.
+   CLOSE-NAME, when non-NIL, is a function of the descriptor that closes it;
+   otherwise the descriptor is closed with CLOSE / CLOSESOCKET. Miser's
+   DETACH-SOCKET-DESCRIPTOR retires the socket and gives the caller a
+   streamless descriptor to close.")
 
 (defvar *held-fds* (make-hash-table :test #'eq)
-  "usocket → (descriptor . release function), for descriptors SOCKET-FD holds.")
+  "usocket → (descriptor . close function), for descriptors SOCKET-FD detached.")
 
 (defvar *held-fds-lock* (stack-concurrency:make-lock :name "http-backend-async held fds"))
 
@@ -103,35 +125,48 @@ CCL), so look the package up first."
   "True when this Lisp has a socket → OS descriptor reader, so
    http-backend-async can run here (not on ABCL, #65)."
   (and (or (some (lambda (reader) (apply #'%soft reader)) *socket-fd-readers*)
-           (some (lambda (holder)
-                   (and (%soft (first holder) (second holder))
-                        (%soft (first holder) (third holder))))
-                 *socket-fd-holders*))
+           (some (lambda (detacher)
+                   (and (%soft (first detacher) (second detacher))
+                        (or (null (third detacher))
+                            (%soft (first detacher) (third detacher)))))
+                 *socket-fd-detachers*))
        t))
 
+(defun %close-native-fd (fd)
+  "Close FD, an OS socket descriptor detached from its Lisp socket."
+  #+http-backend-async-wsa-io
+  (cffi:foreign-funcall "closesocket" :uintptr fd :int)
+  #-http-backend-async-wsa-io
+  (cffi:foreign-funcall "close" :int fd :int)
+  nil)
+
 (defun %held-fd (usock impl)
-  "USOCK's descriptor through *SOCKET-FD-HOLDERS*, acquired on first use and
-   kept until CLOSE-SOCKET; NIL when no holder applies."
+  "Detach USOCK's descriptor on first use through *SOCKET-FD-DETACHERS* and
+   keep it until CLOSE-SOCKET; NIL when no detacher applies."
   (stack-concurrency:with-lock (*held-fds-lock*)
     (let ((held (gethash usock *held-fds*)))
       (if held
           (car held)
-          (loop for (package acquire release) in *socket-fd-holders*
-                for acquire-fn = (%soft package acquire)
-                for release-fn = (%soft package release)
-                  thereis (and acquire-fn release-fn
-                               (let ((fd (funcall acquire-fn impl)))
+          (loop for entry in *socket-fd-detachers*
+                for package = (first entry)
+                for detach-name = (second entry)
+                for close-name = (third entry)
+                for detach-fn = (%soft package detach-name)
+                for close-fn = (if close-name
+                                   (%soft package close-name)
+                                   #'%close-native-fd)
+                thereis (and detach-fn close-fn
+                             (let ((fd (funcall detach-fn impl)))
+                               (when fd
                                  (setf (gethash usock *held-fds*)
-                                       (cons fd release-fn))
-                                 fd)))))))
+                                       (cons fd close-fn))
+                                 fd))))))))
 
-(defun %release-held-fd (usock)
-  "Release the descriptor SOCKET-FD holds for USOCK, if any."
-  (let ((held (stack-concurrency:with-lock (*held-fds-lock*)
-                (prog1 (gethash usock *held-fds*)
-                  (remhash usock *held-fds*)))))
-    (when held
-      (funcall (cdr held) (%impl-socket usock)))))
+(defun %take-held-fd (usock)
+  "Remove and return (descriptor . close-function) for USOCK, if any."
+  (stack-concurrency:with-lock (*held-fds-lock*)
+    (prog1 (gethash usock *held-fds*)
+      (remhash usock *held-fds*))))
 
 (defun socket-fd (usock)
   "OS descriptor for event-protocol:register-io."
@@ -685,11 +720,22 @@ Winsock error → HTTP-CONNECTION-ERROR."
                  (error 'http-connection-error
                         :message (format nil "socket recv failed: ~A" e))))))))))
 
+(defun %close-impl-socket (usock)
+  #+miser
+  (if (miser-socket:tcp-socket-p usock)
+      (ignore-errors (miser-socket:socket-close usock))
+      (ignore-errors (usocket:socket-close usock)))
+  #-miser
+  (ignore-errors (usocket:socket-close usock)))
+
 (defun close-socket (usock)
   (when usock
-    (unwind-protect (ignore-errors (usocket:socket-close usock))
-      ;; After the close: a held descriptor is closed by its last release (#166).
-      (%release-held-fd usock))))
+    (let ((held (%take-held-fd usock)))
+      (unwind-protect
+           (when held (funcall (cdr held) (car held)))
+        ;; After a real detach the socket is retired; this closes a test
+        ;; detacher's usocket and is a no-op for Miser.
+        (%close-impl-socket usock)))))
 
 (defvar *probe-idle-sockets* t
   "When T, SOCKET-IDLE-OPEN-P probes a pooled cleartext socket before reuse.
