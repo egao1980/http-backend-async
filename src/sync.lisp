@@ -15,8 +15,7 @@
 ;;; thread must never run the caller's loop. An event backend without
 ;;; WAKE-CALL cannot run a shared loop either: it gets a loop per attempt.
 
-(defun %spawn-stream-pump (backend event-backend event-loop handle feed
-                           total-timer)
+(defun %spawn-stream-pump (backend event-backend event-loop handle feed total-timer pool)
   "Run EVENT-LOOP on a new thread until FEED finishes, then end the request
    and close the loop (it was made for this call)."
   (flet ((pump ()
@@ -31,6 +30,7 @@
              (ignore-errors (cancel-request backend handle))
              (when total-timer
                (ignore-errors (cancel event-backend total-timer)))
+             (ignore-errors (drop-loop-connections pool event-loop))
              (ignore-errors (close-event-loop event-backend event-loop)))))
     (stack-concurrency:make-thread #'pump :name "http-backend-async stream pump")))
 
@@ -70,6 +70,7 @@
            (handle nil)
            (total-timer nil)
            (pumped nil)
+           (pool (effective-connection-pool client))
            (want-stream-p (http-request-want-stream request))
            (live-p (and want-stream-p owned-p
                         (%stream-pump-p event-backend event-loop))))
@@ -141,7 +142,7 @@
                                              (lambda ()
                                                (stop event-backend event-loop)))))))
                      (%spawn-stream-pump backend event-backend event-loop
-                                         handle feed total-timer)
+                                         handle feed total-timer pool)
                      (setf pumped t)))))
           ;; A loop made for this call is this call's to release: each open
           ;; libuv loop keeps a descriptor, so one per SEND exhausted
@@ -149,6 +150,7 @@
           ;; out of RUN itself (libuv is mid-iteration there). A pumped loop
           ;; is closed by its pump.
           (when (and owned-p (not in-run) (not pumped))
+            (ignore-errors (drop-loop-connections pool event-loop))
             (close-event-loop event-backend event-loop))))
       (when err (error err))
       result)))

@@ -239,7 +239,7 @@ cannot run a shared loop (no WAKE-CALL), or NIL."))
     (unless (eq phase :run)
       (when (eq phase :done)
         (dolist (pool pools)
-          (ignore-errors (%pool-drop-loop pool el))))
+          (ignore-errors (drop-loop-connections pool el))))
       (when el
         (ignore-errors (close-event-loop eb el))))))
 

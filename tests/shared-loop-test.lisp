@@ -216,9 +216,38 @@
     (pool-release pool (loop-pool-key base loop-b) b)
     (pool-release pool (h2-pool-key (loop-pool-key base loop-a))
                   (make-instance 'h1-pool-stub :socket nil))
-    (ok (= 2 (http-backend-async::%pool-drop-loop pool loop-a)))
+    (ok (= 2 (drop-loop-connections pool loop-a)))
     (ok (null (pool-acquire pool (loop-pool-key base loop-a))))
     (ok (eq b (pool-acquire pool (loop-pool-key base loop-b))))))
+
+;;; #196: a closed loop's idle connections hold pool slots nobody can use.
+(deftest a-closing-loop-leaves-nothing-in-the-pool
+  (let ((*http-fixture-keep-alive* t))
+    (with-fixture (origin http-fixture)
+      (with-async-test (eb el hb)
+        (let* ((pool (make-lru-connection-pool :max-size 8))
+               (client (make-http-client hb :pool pool :timeout '(:connect 5 :read 5))))
+          (flet ((get-stats (want-stream)
+                   (send hb client (make-http-request :method :get :url (fixture-url "/bytes/64")
+                                                      :want-stream want-stream)))
+                 (idle () (http-backend-async::lru-pool-count pool)))
+            (testing "a loop the caller owns: DROP-LOOP-CONNECTIONS"
+              (get-stats nil)
+              (ok (= 1 (idle)) "one idle connection")
+              (ok (= 0 (drop-loop-connections pool (cons :another :loop))) "another loop's: none")
+              (ok (= 1 (idle)))
+              (ok (= 1 (drop-loop-connections pool el)))
+              (ok (= 0 (idle)))
+              (ok (= 0 (drop-loop-connections pool el)) "again: none left")
+              (ok (= 200 (response-status (get-stats nil))) "the loop still serves")
+              (drop-loop-connections pool el))
+            (testing "a loop made for one streamed SEND: dropped as it closes"
+              (let ((body (response-body (get-stats t))))
+                (loop while (%read-lf-line body))
+                (close body))
+              (ok (%wait-until (lambda () (null (%pump-threads))) 5) "the pump ended")
+              (ok (= 0 (idle)))))
+          (event-protocol:close-event-loop eb el))))))
 
 (deftest blocking-send-on-the-io-thread-is-refused
   "A blocking SEND from a callback on the I/O loop would wait on itself."

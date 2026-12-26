@@ -347,6 +347,10 @@ loop bound by the caller runs on a shared I/O thread, as Java's
   the loop (`loop-pool-key`), so a connection is never driven by two loops.
   Keep-alive connections and HTTP/2 streams are reused across calls and
   threads on the same loop. A closed group closes its pooled connections.
+- A loop of your own: call `(drop-loop-connections pool loop)` on its thread
+  before `close-event-loop` (0.9.0, #196). It discards the loop's idle
+  connections, which no later request could take, and returns their count. The
+  backend does it for the loops it makes itself.
 - In-flight limit per group: `*max-in-flight*` (64) requests at once,
   `*max-in-flight-per-host*` (16) to one origin, over all its I/O threads. More wait for a slot; they
   never fail for it. Per client: `:max-in-flight` / `:max-in-flight-per-host`

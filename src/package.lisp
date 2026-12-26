@@ -131,4 +131,5 @@
            #:*max-content-codings*
            #:*ws-max-message-octets*
            #:*ws-close-timeout*
-           #:*retry-stale-non-idempotent*))
+           #:*retry-stale-non-idempotent*
+           #:drop-loop-connections))

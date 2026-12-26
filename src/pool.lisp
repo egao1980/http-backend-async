@@ -192,25 +192,32 @@ server sent no Keep-Alive timeout is not reused, or NIL (*POOL-IDLE-LIMIT*)."))
       (format nil "~A|loop~D" key (loop-id event-loop))
       key))
 
-(defun %pool-drop-loop (pool event-loop)
-  "Discard every connection idle in POOL that belongs to EVENT-LOOP (its key
-   carries the loop's id): the loop is closing. Only an LRU-CONNECTION-POOL
-   can be walked; any other pool keeps such entries until it evicts them."
-  (when (typep pool 'lru-connection-pool)
-    (let* ((mark (format nil "|loop~D" (loop-id event-loop)))
-           (dropped
-             (stack-concurrency:with-lock ((lru-pool-lock pool))
-               (let ((victims '()))
-                 (maphash (lambda (key entries)
-                            (when (and (stringp key) (search mark key)
-                                       ;; "|loop1" must not match "|loop12"
-                                       (let ((end (+ (search mark key) (length mark))))
-                                         (or (= end (length key))
-                                             (char= #\| (char key end)))))
-                              (dolist (e entries) (push e victims))))
-                          (lru-pool-table pool))
-                 (dolist (e victims) (%lru-unlink pool e))
-                 victims))))
-      (dolist (e dropped)
-        (%discard-evicted pool (lru-entry-connection e) (lru-entry-on-evict e)))
-      (length dropped))))
+(defgeneric drop-loop-connections (pool event-loop)
+  (:documentation "Discard every connection idle in POOL that belongs to EVENT-LOOP. → their
+   count. Call it on the loop's thread before CLOSE-EVENT-LOOP: a connection is
+   pinned to the loop that dialed it, so once that loop is closed no request can
+   take it and it only holds a slot of the pool (#196). The backend does it for
+   the loops it makes itself. A pool that cannot be walked (the default method,
+   and NIL) answers 0 and keeps such entries until it evicts them.")
+  (:method (pool event-loop)
+    (declare (ignore pool event-loop))
+    0))
+
+(defmethod drop-loop-connections ((pool lru-connection-pool) event-loop)
+  (let* ((mark (format nil "|loop~D" (loop-id event-loop)))
+         (dropped
+           (stack-concurrency:with-lock ((lru-pool-lock pool))
+             (let ((victims '()))
+               (maphash (lambda (key entries)
+                          (when (and (stringp key) (search mark key)
+                                     ;; "|loop1" must not match "|loop12"
+                                     (let ((end (+ (search mark key) (length mark))))
+                                       (or (= end (length key))
+                                           (char= #\| (char key end)))))
+                            (dolist (e entries) (push e victims))))
+                        (lru-pool-table pool))
+               (dolist (e victims) (%lru-unlink pool e))
+               victims))))
+    (dolist (e dropped)
+      (%discard-evicted pool (lru-entry-connection e) (lru-entry-on-evict e)))
+    (length dropped)))
