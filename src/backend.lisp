@@ -468,14 +468,7 @@ while the request runs (%WATCH-TOKEN).")
       (pool-key* nil)
       (previous-pool-key nil)
       ;; HTTPS via HTTP proxy: CONNECT, then TLS
-      (connect-step nil)
-      (connect-out nil)
-      (connect-wpos 0)
-      (connect-in (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-      (socks-step nil)
-      (socks-out nil)
-      (socks-wpos 0)
-      (socks-in (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+      (tunnel nil)    ; the proxy HANDSHAKE of a :CONNECT or :SOCKS5 route
       ;; A pool: advertise keep-alive; release only when the response also
       ;; allows reuse (the fixture often sends Connection: close).
       (keep-alive-p nil)
@@ -591,8 +584,7 @@ while the request runs (%WATCH-TOKEN).")
                   the read clock."
                    (setf last-activity (get-internal-real-time)))
                  (connect-phase-p ()
-                   (member phase '(:connect :connecting :socks :http-connect
-                                   :proxy-tls-hs
+                   (member phase '(:connect :connecting :handshake :proxy-tls-hs
                                    :tls-hs :reconnect)))
                  (watchdog-tick ()
                    "The longest the watchdog may sleep: the smaller limit, so a
@@ -1073,7 +1065,7 @@ while the request runs (%WATCH-TOKEN).")
                          (async-request-socket handle) sock
                          fd (socket-fd sock)
                          from-pool-p nil
-                         phase :connecting)
+                         phase :connecting tunnel nil)
                    (ecase status
                      (:connected (on-connected))
                      (:pending (arm-io :write))))
@@ -1473,7 +1465,7 @@ while the request runs (%WATCH-TOKEN).")
                    (if (stale-pooled-p)
                        (retry-on-fresh-connection)
                        (fail condition)))
-                 (begin-h2 (&key mux)
+                 (begin-h2 (&key mux received)
                    "Open this request's stream on MUX, or on a new H2-MUX for the
                   connection that just negotiated h2 (its session writes the
                   client preface + SETTINGS, RFC 9113 §3.4). HEADERS go out at
@@ -1491,6 +1483,9 @@ while the request runs (%WATCH-TOKEN).")
                               (session (make-async-h2-session
                                         pump
                                         :stream-class 'async-h2-streaming-client-stream)))
+                         (when received
+                           ;; what the origin sent in the same packet as the proxy's reply
+                           (h2-pump-feed-in pump received))
                          (setf mux (make-h2-mux sock :tls tls
                                                      :session session :pump pump
                                                      :event-backend event-backend
@@ -1545,7 +1540,7 @@ while the request runs (%WATCH-TOKEN).")
                       ;; h2c (RFC 9113 §3.3): the preface goes out at once. The mux takes over
                       ;; the armed IO handle, so arm it first (a connect may be instant).
                       (arm-io :write)
-                      (begin-h2))
+                      (begin-h2 :received (and tunnel (handshake-input tunnel))))
                      (https
                       (setf tls (if (and (route-tls-p route) tls)
                                     ;; TLS to the origin inside the proxy's TLS tunnel (#53)
@@ -1571,189 +1566,48 @@ while the request runs (%WATCH-TOKEN).")
                             phase :write)
                       (arm-io :write)
                       (next-tick (lambda () (on-io :ok))))))
-                 (%socks-append (octets n)
-                   (loop for i below n
-                         do (vector-push-extend (aref octets i) socks-in)))
-                 (%socks-write-step ()
-                   (let ((n (socket-send-octets sock socks-out socks-wpos
-                                                (length socks-out))))
-                     (cond
-                       ((null n) (arm-io :write) nil)
-                       ((zerop n) (arm-io :write) nil)
-                       (t
-                        (incf socks-wpos n)
-                        (if (>= socks-wpos (length socks-out))
-                            t
-                            (progn (arm-io :write) nil))))))
-                 (do-socks ()
-                   "SOCKS5 state machine on the cleartext socket."
+                 (do-handshake ()
+                   "Drive TUNNEL, the proxy's handshake; then start on the origin. Inside the
+   TLS session of an https:// proxy when there is one (#53)."
                    (handler-case
-                       (ecase socks-step
-                         (:greet-write
-                          (when (%socks-write-step)
-                            (setf socks-step :greet-read
-                                  (fill-pointer socks-in) 0)
-                            (arm-io :read)))
-                         (:greet-read
-                          (let ((n (socket-recv-octets sock recv-buf)))
-                            (when (null n) (arm-io :read) (return-from do-socks))
-                            (when (zerop n)
-                              (return-from do-socks
-                                (fail (make-condition 'http-connection-error
-                                                      :message "SOCKS5 EOF on greet"))))
-                            (%socks-append recv-buf n)
-                            (when (>= (fill-pointer socks-in) 2)
-                              (unless (= (aref socks-in 0) #x05)
-                                (return-from do-socks
-                                  (fail (make-condition 'http-connection-error
-                                                        :message "not SOCKS5"))))
-                              (let ((method (aref socks-in 1)))
-                                (case method
-                                  (#x00
-                                   (setf socks-out (socks5-connect-request
-                                                    host port
-                                                    :remote-dns (route-remote-dns-p route))
-                                         socks-wpos 0
-                                         socks-step :connect-write)
-                                   (arm-io :write)
-                                   (next-tick #'do-socks))
-                                  (#x02
-                                   (unless (route-user route)
-                                     (return-from do-socks
-                                       (fail (make-condition
-                                              'http-connection-error
-                                              :message "SOCKS5 auth required"))))
-                                   (setf socks-out (socks5-userpass-request
-                                                    (route-user route) (route-password route))
-                                         socks-wpos 0
-                                         socks-step :auth-write)
-                                   (arm-io :write)
-                                   (next-tick #'do-socks))
-                                  (t
-                                   (fail (make-condition
-                                          'http-connection-error
-                                          :message
-                                          (format nil "SOCKS5 method ~D rejected"
-                                                  method)))))))))
-                         (:auth-write
-                          (when (%socks-write-step)
-                            (setf socks-step :auth-read
-                                  (fill-pointer socks-in) 0)
-                            (arm-io :read)))
-                         (:auth-read
-                          (let ((n (socket-recv-octets sock recv-buf)))
-                            (when (null n) (arm-io :read) (return-from do-socks))
-                            (when (zerop n)
-                              (return-from do-socks
-                                (fail (make-condition 'http-connection-error
-                                                      :message "SOCKS5 EOF on auth"))))
-                            (%socks-append recv-buf n)
-                            (when (>= (fill-pointer socks-in) 2)
-                              (unless (zerop (aref socks-in 1))
-                                (return-from do-socks
-                                  (fail (make-condition 'http-connection-error
-                                                        :message "SOCKS5 auth failed"))))
-                              (setf socks-out (socks5-connect-request
-                                               host port
-                                               :remote-dns (route-remote-dns-p route))
-                                    socks-wpos 0
-                                    socks-step :connect-write)
-                              (arm-io :write)
-                              (next-tick #'do-socks))))
-                         (:connect-write
-                          (when (%socks-write-step)
-                            (setf socks-step :connect-read
-                                  (fill-pointer socks-in) 0)
-                            (arm-io :read)))
-                         (:connect-read
-                          (let ((n (socket-recv-octets sock recv-buf)))
-                            (when (null n) (arm-io :read) (return-from do-socks))
-                            (when (zerop n)
-                              (return-from do-socks
-                                (fail (make-condition 'http-connection-error
-                                                      :message "SOCKS5 EOF on connect"))))
-                            (%socks-append recv-buf n)
-                            (let ((len (socks5-reply-length socks-in)))
-                              (when len
-                                (unless (socks5-reply-ok-p socks-in)
-                                  (return-from do-socks
-                                    (fail (make-condition
-                                           'http-connection-error
-                                           :message
-                                           (format nil "SOCKS5 CONNECT failed status=~D"
-                                                   (aref socks-in 1))))))
-                                (begin-origin-io))))))
+                       (loop
+                         (let ((out (handshake-output tunnel)))
+                           (if out
+                               (multiple-value-bind (pos done want)
+                                   (%write-octets out (handshake-sent tunnel) (length out))
+                                 (setf (handshake-sent tunnel) pos)
+                                 (cond
+                                   (want (arm-tls-want want) (return))
+                                   ((not done) (arm-io :write) (return))
+                                   (t (setf (handshake-output tunnel) nil)
+                                      (arm-io :read))))
+                               (multiple-value-bind (n want)
+                                   (if tls
+                                       (tls-read-octets tls recv-buf)
+                                       (values (socket-recv-octets sock recv-buf) nil))
+                                 (cond
+                                   (want (arm-tls-want want) (return))
+                                   ((null n) (arm-io :read) (return))
+                                   ((eq :done (handshake-feed tunnel recv-buf n))
+                                    (return (begin-origin-io))))))))
                      (http-error (e) (fail e))
                      (error (e)
                        (fail (make-condition 'http-connection-error
                                              :message (princ-to-string e))))))
-                 (%connect-append (octets n)
-                   (loop for i below n
-                         do (vector-push-extend (aref octets i) connect-in)))
-                 (%connect-write-step ()
-                   (multiple-value-bind (pos done want)
-                       ;; inside the TLS session of an https:// proxy (#53)
-                       (%write-octets connect-out connect-wpos (length connect-out))
-                     (setf connect-wpos pos)
-                     (cond
-                      (want (arm-tls-want want) nil)
-                      (done t)
-                      (t (arm-io :write) nil))))
-                 (do-http-connect ()
-                   "HTTP CONNECT tunnel (dexador make-connect-stream) before TLS."
-                   (handler-case
-                       (ecase connect-step
-                         (:write
-                          (when (%connect-write-step)
-                            (setf connect-step :read
-                                  (fill-pointer connect-in) 0)
-                            (arm-io :read)))
-                         (:read
-                          (multiple-value-bind (n want)
-                              ;; inside the TLS session of an https:// proxy (#53)
-                              (if tls
-                                  (tls-read-octets tls recv-buf)
-                                  (values (socket-recv-octets sock recv-buf) nil))
-                            (when (null n)
-                              (if want (arm-tls-want want) (arm-io :read))
-                              (return-from do-http-connect))
-                            (when (zerop n)
-                              (return-from do-http-connect
-                                (fail (make-condition 'http-connection-error
-                                                      :message "proxy CONNECT EOF"))))
-                            (%connect-append recv-buf n)
-                            (let ((max (getf (%ss-limits st) :max-response-header-octets)))
-                              (when (and max (> (length connect-in) max)
-                                         (null (%header-block-end connect-in)))
-                                (error 'http-response-too-large
-                                       :limit-name :max-response-header-octets :limit max
-                                       :detail "proxy CONNECT reply header block over the limit"
-                                       :message "proxy CONNECT reply header block over the limit")))
-                            (let ((hend (%header-block-end connect-in)))
-                              (when hend
-                                (unless (connect-response-ok-p connect-in)
-                                  (return-from do-http-connect
-                                    (fail (make-condition
-                                           'http-connection-error
-                                           :message
-                                           (format nil "proxy CONNECT failed: ~A"
-                                                   (encoding-protocol:decode-utf-8-lenient connect-in :end (min hend 120)))))))
-                                (begin-origin-io))))))
-                     (http-error (e) (fail e))
-                     (error (e)
-                       (fail (make-condition 'http-connection-error
-                                             :message (princ-to-string e))))))
+                 (begin-handshake (handshake)
+                   (setf tunnel handshake
+                         phase :handshake)
+                   (arm-io :write)
+                   (next-tick (lambda () (on-io :ok))))
                  (on-connected ()
                    (set-socket-nonblocking sock t)
                    (cond
                      ((eq (route-form route) :socks5)
-                      (setf phase :socks
-                            socks-step :greet-write
-                            socks-out (socks5-greeting :username (route-user route))
-                            socks-wpos 0
-                            (fill-pointer socks-in) 0)
-                      (arm-io :write)
-                      (next-tick (lambda () (on-io :ok))))
+                      (begin-handshake
+                       (make-socks5-handshake host port
+                                              :remote-dns (route-remote-dns-p route)
+                                              :user (route-user route)
+                                              :password (route-password route))))
                      ((and (route-tls-p route) (null tls))
                       ;; https:// proxy: TLS to it before any octet of CONNECT or the request,
                       ;; verified against the proxy's host name (curl, urllib3; #53). The
@@ -1767,18 +1621,13 @@ while the request runs (%WATCH-TOKEN).")
                       (arm-io :write)
                       (next-tick (lambda () (on-io :ok))))
                      ((eq (route-form route) :connect)
-                      (setf phase :http-connect
-                            connect-step :write
-                            connect-out (build-connect-request-octets
-                                         host port
-                                         :proxy-authorization
-                                         (make-secret
-                                          (proxy-authorization-value
-                                           (route-user route) (route-password route))))
-                            connect-wpos 0
-                            (fill-pointer connect-in) 0)
-                      (arm-io :write)
-                      (next-tick (lambda () (on-io :ok))))
+                      (begin-handshake
+                       (make-connect-handshake
+                        host port
+                        :proxy-authorization (make-secret
+                                              (proxy-authorization-value
+                                               (route-user route) (route-password route)))
+                        :max-reply-octets (getf (%ss-limits st) :max-response-header-octets))))
                      (t (begin-origin-io))))
                  (do-tls-hs ()
                    (loop
@@ -1943,9 +1792,8 @@ while the request runs (%WATCH-TOKEN).")
                          (:connecting
                           (when (tcp-connect-finish sock)
                             (on-connected)))
-                         (:socks (do-socks))
+                         (:handshake (do-handshake))
                          (:proxy-tls-hs (do-tls-hs))
-                         (:http-connect (do-http-connect))
                          (:tls-hs (do-tls-hs))
                          (:h2 nil)
                          (:write (do-write))

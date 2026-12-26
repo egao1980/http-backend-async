@@ -103,6 +103,65 @@
           (loop while servers do (ignore-errors (http2/server:stop (pop servers))))
           (drop-loop-connections pool el))))))
 
+(defun %relay (from to)
+  (ignore-errors
+    (loop for octet = (read-byte from nil nil)
+          while octet
+          do (write-byte octet to)
+             (unless (listen from) (force-output to))))
+  (ignore-errors (close to)))
+
+(defun %serve-socks5 (client)
+  "One SOCKS5 tunnel. The success reply shares its packet with the first half of
+   an empty SETTINGS frame, as when the origin speaks first."
+  (flet ((take (n) (loop repeat n collect (read-byte client)))
+         (put (&rest octets)
+           (write-sequence (coerce octets '(vector (unsigned-byte 8))) client)
+           (force-output client)))
+    (take 3)
+    (put 5 0)
+    (let* ((request (take 10))
+           (origin (usocket:socket-stream
+                    (usocket:socket-connect "127.0.0.1"
+                                            (+ (* 256 (nth 8 request)) (nth 9 request))
+                                            :element-type '(unsigned-byte 8)))))
+      (put 5 0 0 1 0 0 0 0 0 0   0 0 0 4)
+      (sleep 0.2)
+      (put 0 0 0 0 0)
+      (let ((up (stack-concurrency:make-thread (lambda () (%relay client origin))
+                                               :name "socks-up")))
+        (%relay origin client)
+        (%join-or-destroy up)))))
+
+(deffixture socks5-proxy ()
+  "A SOCKS5 proxy for one tunnel; yields its URL."
+  (let* ((server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t
+                                                      :element-type '(unsigned-byte 8)))
+         (thread (stack-concurrency:make-thread
+                  (lambda ()
+                    (ignore-errors
+                      (let ((c (usocket:socket-accept server :element-type '(unsigned-byte 8))))
+                        (unwind-protect (%serve-socks5 (usocket:socket-stream c))
+                          (ignore-errors (usocket:socket-close c))))))
+                  :name "socks5-proxy")))
+    (yield (format nil "socks5://127.0.0.1:~D" (usocket:get-local-port server)))
+    (ignore-errors (usocket:socket-close server))
+    (%join-or-destroy thread)))
+
+(deftest h2c-through-a-socks5-proxy
+  (with-async-test (eb el hb)
+    (with-fixture (base h2c-origin)
+      (with-fixture (proxy socks5-proxy)
+        (let* ((pool (make-lru-connection-pool :max-size 8))
+               (res (%outcome (get-async (concatenate 'string base "/h2c-echo")
+                                         :client (make-http-client hb :http-version :http/2
+                                                                      :proxy proxy :pool pool)
+                                         :accept-encoding nil))))
+          (ok (typep res 'http-response) (format nil "~A" res))
+          (ok (eq :http/2 (response-http-version res)))
+          (ok (= 200000 (length (response-body res))))
+          (drop-loop-connections pool el))))))
+
 (deftest h2c-is-never-guessed
   (with-async-test (eb el hb)
     (with-fixture (fixture http-fixture)
