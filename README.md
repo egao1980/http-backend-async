@@ -54,7 +54,11 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
   the next request queues (FIFO) for its next free stream, and dials another
   connection only after `*h2-stream-wait-timeout*` (2 s; NIL dials at once) or
   when `*h2-max-stream-waiters*` (32) already wait. Needs http2
-  ≥ 2.1.2 to read the peer's limit — older http2 reuses one stream at a time.
+  ≥ 2.2.8 (0.9.0, #184): the code that calls it is the system
+  `http-backend-async/http2`, loaded on first use; `http-backend-async/ws` is
+  the same for fast-websocket. Depending on `http2/client` alone no longer
+  readies HTTP/2 inside a running ASDF operation: depend on
+  `http-backend-async/h2`.
   Live h2 tests: `HTTP_ASYNC_H2_LIVE=1`
 - Timeouts follow `http-protocol:http-timeout`: `:connect` bounds TCP/proxy/TLS
   setup, `:read` the silence between octets (a stream that keeps arriving is

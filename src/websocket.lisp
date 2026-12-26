@@ -10,11 +10,17 @@
 (defvar *fast-websocket-loaded* nil)
 
 (defun ensure-fast-websocket ()
+  "True when http-backend-async/ws, the code that calls fast-websocket, is loaded,
+   now if need be."
   (or *fast-websocket-loaded*
       (with-soft-load-lock ()
         (or *fast-websocket-loaded*
             (setf *fast-websocket-loaded*
-                  (soft-load-system "fast-websocket"))))))
+                  (soft-load-system "http-backend-async/ws"))))))
+
+;; websocket-wire.lisp (http-backend-async/ws); callers go through
+;; ENSURE-FAST-WEBSOCKET first.
+(declaim (ftype function %compose-ws-frame %make-ws-frame-parser))
 
 (defmethod backend-ws-transports ((backend async-backend))
   "RFC 8441 Extended CONNECT when http2/client + fast-websocket load."
@@ -35,42 +41,6 @@
             :accessor h2-ws-payload)
    (got-headers-p :initform nil :accessor h2-ws-got-headers-p)
    (peer-ended-p :initform nil :accessor h2-ws-peer-ended-p)))
-
-(defun %ensure-h2-ws-stream-class ()
-  "CLIENT-STREAM that queues DATA for RFC 6455 parsing."
-  (with-soft-load-lock ()
-    (%ensure-h2-ws-stream-class-1)))
-
-(defun %ensure-h2-ws-stream-class-1 ()
-  (ensure-http2)
-  (let ((client-stream (find-symbol "CLIENT-STREAM" :http2/client))
-        (header-m (find-symbol "HEADER-COLLECTING-MIXIN" :http2/core))
-        (apply-data (find-symbol "APPLY-DATA-FRAME" :http2/core))
-        (peer-ends (find-symbol "PEER-ENDS-HTTP-STREAM" :http2/core))
-        (process-end (find-symbol "PROCESS-END-HEADERS" :http2/core)))
-    (unless (and client-stream header-m apply-data)
-      (error 'ws-transport-not-available
-             :requested :http/2
-             :message "http2 missing CLIENT-STREAM / APPLY-DATA-FRAME"))
-    (unless (find-class 'async-h2-ws-stream nil)
-      (eval `(defclass async-h2-ws-stream
-                 (,client-stream ,header-m async-h2-ws-payload-mixin)
-               ())))
-    (eval `(defmethod ,apply-data ((stream async-h2-ws-stream) data start end)
-             (loop for i from start below end
-                   do (vector-push-extend (aref data i) (h2-ws-payload stream)))
-             ;; Credit the octets back at once (#152): without WINDOW_UPDATE the
-             ;; peer stopped after 64 KiB. The payload is bounded by
-             ;; *WS-MAX-MESSAGE-OCTETS* instead.
-             (%h2-write-window-update stream (- end start))))
-    (when process-end
-      (eval `(defmethod ,process-end :after ((connection t) (stream async-h2-ws-stream))
-               (declare (ignore connection))
-               (setf (h2-ws-got-headers-p stream) t))))
-    (when peer-ends
-      (eval `(defmethod ,peer-ends :after ((stream async-h2-ws-stream))
-               (setf (h2-ws-peer-ended-p stream) t))))
-    t))
 
 (defvar *ws-max-message-octets* (* 64 1024 1024)
   "The most octets one WebSocket message may take, its fragments together
@@ -124,16 +94,6 @@
            :reader async-ws-in-buf
            :documentation "Inbound octets short of a whole frame (%WS-FRAME-SIZE).")))
 
-(defun %fw-sym (name)
-  (or (find-symbol name :fast-websocket)
-      (error "fast-websocket symbol ~a missing" name)))
-
-(defun %h2-sym (name &rest packages)
-  (or (loop for p in packages
-            for s = (and (find-package p) (find-symbol name p))
-            when s return s)
-      (error "http2 symbol ~a not found in ~a" name packages)))
-
 (defun %async-ws-fire (conn event &rest args)
   (let ((fn (gethash event (async-ws-handlers conn))))
     (when fn (ignore-errors (apply fn args)))))
@@ -152,19 +112,10 @@
    %ASYNC-WS-FEED-PENDING writes it as DATA frames while the peer's window
    allows, in order."
   (ensure-fast-websocket)
-  (let ((frame (funcall (symbol-function (%fw-sym "COMPOSE-FRAME"))
-                        data :type type :code code :masking t)))
+  (let ((frame (%compose-ws-frame data type code)))
     (setf (async-ws-pending conn)
           (nconc (async-ws-pending conn) (list (cons frame 0))))
     frame))
-
-(defun %h2-stream-window (stream)
-  "The peer's HTTP/2 send window for STREAM: the smaller of the stream and
-connection windows (0 when the peer has not credited any octets)."
-  (let ((available (find-symbol "AVAILABLE-WINDOW-SIZE" :http2/core)))
-    (if (and available (fboundp available))
-        (max 0 (funcall available stream))
-        most-positive-fixnum)))
 
 (defun %async-ws-feed-pending (conn)
   "Move CONN's queued WebSocket frames into the HTTP/2 pump as DATA frames of
@@ -239,14 +190,9 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
    thread, inside %ASYNC-WS-DRAIN-PAYLOAD: frames it queues (Pong, the Close
    echo) go out with the next %ASYNC-WS-SERVICE-OUT."
   (ensure-fast-websocket)
-  (let* ((make-ws (symbol-function (%fw-sym "MAKE-WS")))
-         (make-parser (symbol-function (%fw-sym "MAKE-PARSER")))
-         (ws (funcall make-ws))
-         (max (async-ws-max-message-octets conn)))
+  (let* ((max (async-ws-max-message-octets conn)))
     (setf (async-ws-parser conn)
-          (apply make-parser ws
-                 :require-masking nil
-                 :message-callback
+          (apply #'%make-ws-frame-parser :message-callback
                  (lambda (msg)
                    (setf (async-ws-message-octets conn) 0)
                    (unless (async-ws-close-received-p conn)
@@ -479,7 +425,6 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
         (%refuse-connect error-callback 'http-protocol:unsupported-operation
                          :operation :proxy
                          :message "async Extended CONNECT proxy is P2")))
-    (%ensure-h2-ws-stream-class)
     (multiple-value-bind (host port uri) (%ws-url-parts url)
       (multiple-value-bind (event-backend event-loop) (%ensure-event-context)
         (let* ((cb (or callback (lambda (c) (declare (ignore c)))))
@@ -632,15 +577,13 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                    (kick))
                  (open-connect ()
                    (setf h2-stream
-                         (let* ((connection (async-h2-session-connection h2-session))
-                                (open (%h2-sym "OPEN-HTTP2-STREAM" :http2/core))
-                                (fields (%http2-headers-for-lib
-                                         (make-extended-connect-ws-headers
-                                          uri
-                                          :headers client-headers
-                                          :protocols protocols))))
-                           (funcall open connection fields
-                                    :end-stream nil :end-headers t))
+                         (h2-open-stream (async-h2-session-connection h2-session)
+                                         (%http2-headers-for-lib
+                                          (make-extended-connect-ws-headers
+                                           uri
+                                           :headers client-headers
+                                           :protocols protocols))
+                                         nil)
                          out (or (and (h2-pump-pending-out-p h2-pump)
                                       (h2-pump-take-out h2-pump))
                                  out)
@@ -705,8 +648,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                  (do-h2-connect-read ()
                    (loop
                      (when (and h2-stream (h2-ws-got-headers-p h2-stream))
-                       (let* ((get-status (%h2-sym "GET-STATUS" :http2/client :http2/core))
-                              (status-s (funcall get-status h2-stream))
+                       (let* ((status-s (h2-stream-status h2-stream))
                               (status (ignore-errors
                                         (parse-integer (princ-to-string status-s)))))
                          (unless (and status (<= 200 status 299))
@@ -923,7 +865,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
   ;; load on this thread, not on the I/O thread (#107)
   (ensure-http2)
   (ensure-fast-websocket)
-  (ignore-errors (%ensure-h2-ws-stream-class)) ; connect-async reports a missing one
+  ; connect-async reports a missing one
   (let ((worker (%group-take-worker group))
         (cell (%make-await)))
     (multiple-value-bind (syms vals) (%capture-specials)

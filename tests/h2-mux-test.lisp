@@ -405,7 +405,6 @@
 (deftest h2-mux-peer-reset-fails-one-stream
   (let* ((*mem-ended* nil)
          (*h2-max-streams-per-connection* 10)
-         (http-backend-async::*h2-unknown-peer-max-streams* 10)
          (pair (make-mem-pair))
          (mux (mem-pair-mux pair))
          (results (list nil))
@@ -429,7 +428,6 @@
 
 (deftest h2-mux-cancel-resets-stream-and-keeps-connection
   (let* ((*mem-ended* nil)
-         (http-backend-async::*h2-unknown-peer-max-streams* 10)
          (pool (make-lru-connection-pool :max-size 4))
          (pair (make-mem-pair :pool pool))
          (mux (mem-pair-mux pair))
@@ -483,7 +481,6 @@
 
 (deftest h2-mux-connection-error-fails-every-stream
   (let* ((*mem-ended* nil)
-         (http-backend-async::*h2-unknown-peer-max-streams* 10)
          (pair (make-mem-pair))
          (mux (mem-pair-mux pair))
          (errors (list nil)))

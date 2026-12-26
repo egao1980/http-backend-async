@@ -65,7 +65,6 @@
     *pool-idle-limit*
     *probe-idle-sockets*
     *h2-max-streams-per-connection*
-    *h2-unknown-peer-max-streams*
     *h2-stream-wait-timeout*
     *h2-max-stream-waiters*)
   "Specials a request reads when it starts. The caller's values are bound

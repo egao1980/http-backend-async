@@ -20,10 +20,6 @@
 (defvar *h2-max-streams-per-connection* 100
   "Upper bound on concurrent streams per HTTP/2 connection, below the peer's limit.")
 
-(defvar *h2-unknown-peer-max-streams* 1
-  "Streams allowed when the http2 library cannot report the peer's
-   SETTINGS_MAX_CONCURRENT_STREAMS (http2 < 2.1.2): sequential reuse only.")
-
 (defvar *h2-stream-wait-timeout* 2.0
   "Seconds a request waits for a stream on a full HTTP/2 connection to its origin
    before it dials another connection. NIL or 0: dial at once.")
@@ -81,15 +77,11 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
   (async-h2-session-connection (async-h2-conn-session mux)))
 
 (defun h2-mux-peer-max-streams (mux)
-  "The peer's SETTINGS_MAX_CONCURRENT_STREAMS, capped locally. NIL from the library
-   means none announced yet: unlimited per RFC 9113 §6.5.2."
-  (let ((reader (find-symbol "GET-PEER-MAX-CONCURRENT-STREAMS" :http2/core)))
-    (if (and reader (fboundp reader))
-        (let ((limit (funcall reader (h2-mux-connection mux))))
-          (if limit
-              (min limit *h2-max-streams-per-connection*)
-              *h2-max-streams-per-connection*))
-        (min *h2-unknown-peer-max-streams* *h2-max-streams-per-connection*))))
+  "The peer's SETTINGS_MAX_CONCURRENT_STREAMS, capped locally. None announced
+   yet means unlimited (RFC 9113 §6.5.2): the local cap."
+  (min (or (h2-connection-max-streams (h2-mux-connection mux))
+           *h2-max-streams-per-connection*)
+       *h2-max-streams-per-connection*))
 
 (defun h2-mux-active-count (mux)
   (length (h2-mux-users mux)))
@@ -283,13 +275,8 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
 
 (defun h2-mux-reset-stream (mux stream)
   "RST_STREAM CANCEL for a stream we abandon (timeout, cancel, error)."
-  (let ((conn (h2-mux-connection mux))
-        (rst (find-symbol "WRITE-RST-STREAM-FRAME" :http2/core))
-        (cancel-code (symbol-value (find-symbol "+CANCEL+" :http2/core)))
-        (close-stream (find-symbol "CLOSE-HTTP2-STREAM" :http2/core)))
-    (when (member stream (%h2-connection-streams conn))
-      (ignore-errors (funcall rst stream cancel-code))
-      (ignore-errors (funcall close-stream stream 'cancelled)))))
+  (when (member stream (%h2-connection-streams (h2-mux-connection mux)))
+    (h2-cancel-stream stream)))
 
 (defun h2-mux-stream-done (mux stream &key reset)
   "A request is finished with STREAM: reset it if asked (or still open), then
@@ -431,28 +418,6 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
         (h2-mux-die mux (make-condition 'http-connection-error
                                         :message (%h2-condition-message e)))))))
 
-(defun %h2-condition-message (condition)
-  "Text for CONDITION. http2 conditions are named, not printed: some of their
-   report functions read unbound slots (memory fault under safety 0)."
-  (let ((pkg (symbol-package (type-of condition)))
-        (inner (%h2-inner-error condition)))
-    (cond
-      ((and pkg (search "HTTP2" (package-name pkg)) inner)
-       ;; DECOMPRESSION-FAILED wraps whatever broke inside the header block
-       (format nil "HTTP/2 ~(~A~): ~A" (type-of condition) (%h2-condition-message inner)))
-      ((and pkg (search "HTTP2" (package-name pkg)))
-       (format nil "HTTP/2 ~(~A~)" (type-of condition)))
-      (t
-       (or (ignore-errors (princ-to-string condition))
-           (format nil "~(~A~)" (type-of condition)))))))
-
-(defun %h2-inner-error (condition)
-  "The error an http2 condition wraps (DECOMPRESSION-FAILED :INTERNAL-ERROR), or NIL."
-  (let ((reader (find-symbol "GET-INTERNAL-ERROR" :http2/core)))
-    (and reader (fboundp reader)
-         (let ((inner (ignore-errors (funcall reader condition))))
-           (and (typep inner 'condition) (not (eq inner condition)) inner)))))
-
 (defun %arm-want (mux want)
   (h2-mux-arm mux (ecase want (:want-read :read) (:want-write :write))))
 
@@ -482,19 +447,18 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
     (loop
       (when (eq (h2-mux-state mux) :dead)
         (return-from h2-mux-process nil))
-      (let ((stream-error (find-symbol "HTTP-STREAM-ERROR" :http2/core))
-            (get-stream (find-symbol "GET-STREAM" :http2/core)))
-        (handler-case
-            (unless (h2-process-pending session)
-              (return))
-          (serious-condition (e)
-            (unless (and stream-error (typep e stream-error))
+      (handler-case
+          (unless (h2-process-pending session)
+            (return))
+        (serious-condition (e)
+          (let ((stream (h2-error-stream e)))
+            (unless stream
               (error e))
             ;; The frame was consumed whole: resume at the next frame header.
-            (setf (async-h2-session-parse-fn session) (%h2-parse-frame-header-fn)
+            (setf (async-h2-session-parse-fn session)
+                  (h2-frame-header-parser (h2-mux-connection mux))
                   (async-h2-session-parse-need session) 9)
-            (h2-mux-fail-stream mux (ignore-errors (funcall get-stream e))
-                                (%h2-condition-message e))))))
+            (h2-mux-fail-stream mux stream (%h2-condition-message e))))))
     (when (eq (h2-mux-state mux) :dead)
       (return-from h2-mux-process nil))
     (let ((live (%h2-connection-streams (h2-mux-connection mux))))
