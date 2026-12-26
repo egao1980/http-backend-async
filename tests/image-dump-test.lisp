@@ -45,7 +45,7 @@
 (defun %run-child (command env)
   "→ exit code, stdout, stderr of COMMAND."
   (stack-process:run command :env env :output :string :error-output :string
-                             :timeout 600))
+                             :timeout 120))
 
 (defun %child-ok (what code out err)
   "T when the child exited 0; else print its output's tail for the log."
@@ -58,6 +58,9 @@
 (deftest image-saves-after-a-request
   "#114: save-lisp-and-die after a blocking request (no I/O thread left
    running), then the restored image starts a new shared group."
+  ;; #203: saving alone can take a minute on Windows. Allow both
+  ;; 120-second child deadlines plus time for setup and cleanup.
+  (watchdog-allow 300)
   (let ((save (asdf:system-relative-pathname
                "http-backend-async" "tests/fixtures/image-dump-save.lisp"))
         (restore (asdf:system-relative-pathname
