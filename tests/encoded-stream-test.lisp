@@ -5,7 +5,7 @@
    Accept-Encoding without a warning."
   (let ((warnings '()))
     (handler-bind ((warning (lambda (w) (push w warnings) (muffle-warning w))))
-      (http-backend-async::%accept-encoding-header :default))
+      (http-protocol:accept-encoding-header-value :default))
     (ok (null warnings) (format nil "~{~A~^; ~}" warnings))))
 
 ;;; http-protocol#47: a text/event-stream with Content-Encoding gzip (the

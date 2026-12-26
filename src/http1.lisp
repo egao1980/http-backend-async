@@ -24,16 +24,6 @@
         h
         (format nil "~A:~A" h port))))
 
-(defun %accept-encoding-header (spec)
-  (cond ((null spec) nil)
-        ((member spec '(:default t) :test #'eq)
-         (default-accept-encoding :as :string))
-        ((stringp spec) spec)
-        ((listp spec)
-         (format nil "~{~(~A~)~^,~}"
-                 (mapcar #'normalize-content-coding spec)))
-        (t (string spec))))
-
 (defun %method-string (method)
   (string-upcase (string method)))
 

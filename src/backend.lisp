@@ -543,7 +543,7 @@ reader never waits on a request that no longer runs.")
                                           :event-backend event-backend
                                           :event-loop event-loop)
                    :cookie-jar (resolve-cookie-jar client request :url (http-request-url request))
-                   :ae (%accept-encoding-header (http-request-accept-encoding request))
+                   :ae (accept-encoding-header-value (http-request-accept-encoding request))
                    :route (hop-route proxy-url uri)
                    :keep-alive-p (not (null pool))
                    :retry-any-method-p (client-retry-stale-non-idempotent-p client)

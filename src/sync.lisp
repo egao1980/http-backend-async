@@ -161,10 +161,6 @@
       (ignore-errors (close b :abort t))))
   (release-response-connection res :abort t))
 
-(defun %sleep-retry (seconds)
-  (when (and seconds (plusp seconds))
-    (sleep seconds)))
-
 (defun %raise-send-failure (condition)
   "Signal CONDITION, the reason SEND gives up. A TLS-RAGGED-EOF-ERROR that
    carries its response (#94) is signalled with a CONTINUE restart: → that
@@ -194,41 +190,20 @@
       (%await-send-async backend client request :timeout-seconds timeout-seconds)))
 
 (defmethod send ((backend async-backend) client request &key)
-  "Blocking send: await SEND-ASYNC with HTTP-RETRY backoff. Without a loop
+  "Blocking send: SEND-ASYNC, awaited, under CALL-WITH-RETRY. Without a loop
    bound by the caller it runs on CLIENT-IO-GROUP's I/O thread."
-  (let* ((group (%blocking-io-group client request))
-         (retry (effective-retry request client))
-         ;; Only a :TOTAL cap bounds the wait: a streamed body that keeps
-         ;; arriving under a :READ (idle) timeout is never cut off.
-         (total-s (%timeout-seconds request client))
-         (attempt 0)
-         (last-condition nil)
-         (last-response nil))
-    (loop
-      (incf attempt)
-      (handler-case
-          (let ((res (%send-attempt group backend client request total-s)))
-            (setf last-response res)
-            (let ((status (response-status res)))
-              (if (retry-should-retry-p retry attempt
-                                        (http-request-method request)
-                                        :status status
-                                        :response res)
-                  (progn
-                    (%discard-response-body res)
-                    (%sleep-retry (retry-delay-seconds retry attempt
-                                                       :response res)))
-                  (return-from send res))))
-        (http-client-closed-error (e)
-          (return-from send (error e)))
-        (http-error (e)
-          (setf last-condition e)
-          (if (retry-should-retry-p retry attempt
-                                    (http-request-method request)
-                                    :condition e)
-              (%sleep-retry (retry-delay-seconds retry attempt))
-              (return-from send (%raise-send-failure e)))))
-      (when (>= (1- attempt) (retry-total retry))
-        (if last-condition
-            (return-from send (%raise-send-failure last-condition))
-            (return-from send last-response))))))
+  (let ((group (%blocking-io-group client request))
+        ;; Only a :TOTAL cap bounds the wait: a streamed body that keeps
+        ;; arriving under a :READ (idle) timeout is never cut off.
+        (total-s (%timeout-seconds request client)))
+    (%raise-send-failure
+     (block failed
+       (handler-case
+           (return-from send
+             (call-with-retry
+              request client
+              (lambda ()
+                (handler-case (%send-attempt group backend client request total-s)
+                  ;; a connection error to the policy, but the client is gone
+                  (http-client-closed-error (e) (return-from failed e))))))
+         (http-error (e) e))))))
