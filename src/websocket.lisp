@@ -454,28 +454,31 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
 ;;; connect-async — primary path
 ;;; ---------------------------------------------------------------------------
 
+(defun %refuse-connect (error-callback type &rest initargs)
+  "Hand ERROR-CALLBACK a condition of TYPE, or signal it without one. → NIL."
+  (let ((e (apply #'make-condition type initargs)))
+    (if error-callback (funcall error-callback e) (error e))
+    nil))
+
 (defmethod connect-async ((backend async-backend) client url
                           &key transport callback error-callback)
   (let ((resolved (resolve-ws-transport backend client :transport transport)))
     (unless (eq resolved :http/2)
-      (let ((e (make-condition 'ws-transport-not-available
-                               :requested (or transport (ws-client-transport client))
-                               :negotiated resolved
-                               :message "async-backend only speaks RFC 8441 Extended CONNECT (:http/2)")))
-        (if error-callback (funcall error-callback e) (error e))
-        (return-from connect-async nil)))
+      (return-from connect-async
+        (%refuse-connect error-callback 'ws-transport-not-available
+                         :requested (or transport (ws-client-transport client))
+                         :negotiated resolved
+                         :message "async-backend only speaks RFC 8441 Extended CONNECT (:http/2)")))
     (unless (and (ensure-http2) (ensure-fast-websocket))
-      (let ((e (make-condition 'ws-transport-not-available
-                               :requested :http/2
-                               :message "http2/client or fast-websocket not loadable")))
-        (if error-callback (funcall error-callback e) (error e))
-        (return-from connect-async nil)))
+      (return-from connect-async
+        (%refuse-connect error-callback 'ws-transport-not-available
+                         :requested :http/2
+                         :message "http2/client or fast-websocket not loadable")))
     (when (ws-client-proxy client)
-      (let ((e (make-condition 'http-protocol:unsupported-operation
-                               :operation :proxy
-                               :message "async Extended CONNECT proxy is P2")))
-        (if error-callback (funcall error-callback e) (error e))
-        (return-from connect-async nil)))
+      (return-from connect-async
+        (%refuse-connect error-callback 'http-protocol:unsupported-operation
+                         :operation :proxy
+                         :message "async Extended CONNECT proxy is P2")))
     (%ensure-h2-ws-stream-class)
     (multiple-value-bind (host port uri) (%ws-url-parts url)
       (multiple-value-bind (event-backend event-loop) (%ensure-event-context)
@@ -616,6 +619,8 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                        (next-tick (lambda () (%async-ws-on-io c :ok))))
                      (handler-case (funcall cb conn)
                        (error (e) (warn "ws callback failed: ~A" e)))))
+                 (kick ()
+                   (next-tick (lambda () (on-io :ok))))
                  (begin-h2 ()
                    (setf h2-pump (make-instance 'async-h2-pump-stream)
                          h2-session (make-async-h2-session
@@ -624,7 +629,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                          out-pos 0
                          phase :h2-settings)
                    (arm-io :write)
-                   (next-tick (lambda () (on-io :ok))))
+                   (kick))
                  (open-connect ()
                    (setf h2-stream
                          (let* ((connection (async-h2-session-connection h2-session))
@@ -642,7 +647,7 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                          out-pos 0
                          phase :h2-connect-write)
                    (arm-io :write)
-                   (next-tick (lambda () (on-io :ok))))
+                   (kick))
                  (do-tls-hs ()
                    (loop
                      (ecase (tls-handshake-step tls)
@@ -746,68 +751,56 @@ that does not fit waits in the queue for the next WINDOW_UPDATE. Loop thread onl
                                                :context tls-context)
                          phase :tls-hs)
                    (arm-io :write)
-                   (next-tick (lambda () (on-io :ok))))
+                   (kick))
                  (do-connect ()
-                   (handler-case
-                       (multiple-value-bind (usock status)
-                           (tcp-connect-nb host port
-                                           :timeout 30.0
-                                           :on-async
-                                           (lambda (usock condition)
-                                             ;; Worker thread (no nonblocking connect
-                                             ;; on this Lisp, #139): hop onto the loop.
-                                             (let ((thunk
-                                                     (lambda ()
-                                                       (cond
-                                                         (finished-p (close-socket usock))
-                                                         (condition
-                                                          (fail (make-condition
-                                                                 'ws-protocol:ws-connection-error
-                                                                 :message (princ-to-string condition))))
-                                                         (t (adopt-socket usock :connected))))))
-                                               (handler-case
-                                                   (event-protocol:wake-call event-backend event-loop thunk)
-                                                 (event-protocol:unsupported-operation ()
-                                                   (defer event-backend event-loop thunk)
-                                                   (ignore-errors (wake event-backend event-loop)))))))
-                         (setf phase :connecting)
-                         (unless (eq status :async)
-                           (adopt-socket usock status)))
-                     (error (e)
-                       (fail (make-condition 'ws-protocol:ws-connection-error
-                                             :message (princ-to-string e))))))
+                   (failing-as (fail ws-protocol:ws-connection-error)
+                     (multiple-value-bind (usock status)
+                         (tcp-connect-nb host port
+                                         :timeout 30.0
+                                         :on-async
+                                         (lambda (usock condition)
+                                           ;; Worker thread (no nonblocking connect
+                                           ;; on this Lisp, #139): hop onto the loop.
+                                           (let ((thunk
+                                                   (lambda ()
+                                                     (cond
+                                                       (finished-p (close-socket usock))
+                                                       (condition
+                                                        (fail (make-condition
+                                                               'ws-protocol:ws-connection-error
+                                                               :message (princ-to-string condition))))
+                                                       (t (adopt-socket usock :connected))))))
+                                             (handler-case
+                                                 (event-protocol:wake-call event-backend event-loop thunk)
+                                               (event-protocol:unsupported-operation ()
+                                                 (defer event-backend event-loop thunk)
+                                                 (ignore-errors (wake event-backend event-loop)))))))
+                       (setf phase :connecting)
+                       (unless (eq status :async)
+                         (adopt-socket usock status)))))
                  (adopt-socket (usock status)
-                   (handler-case
-                       (progn
-                         (setf sock usock
-                               fd (socket-fd sock)
-                               phase :connecting)
-                         (ecase status
-                           (:connected (on-connected))
-                           (:pending (arm-io :write))))
-                     (error (e)
-                       (fail (make-condition 'ws-protocol:ws-connection-error
-                                             :message (princ-to-string e))))))
+                   (failing-as (fail ws-protocol:ws-connection-error)
+                     (setf sock usock
+                           fd (socket-fd sock)
+                           phase :connecting)
+                     (ecase status
+                       (:connected (on-connected))
+                       (:pending (arm-io :write)))))
                  (on-io (status &optional code)
                    (when finished-p (return-from on-io nil))
                    (when (eq status :error)
                      (return-from on-io
                        (fail (make-condition 'ws-protocol:ws-connection-error
                                              :message (poll-error-message code)))))
-                   (handler-case
-                       (ecase phase
-                         (:connecting
-                          (when (tcp-connect-finish sock)
-                            (on-connected)))
-                         (:tls-hs (do-tls-hs))
-                         (:h2-settings (do-h2-settings))
-                         (:h2-connect-write (do-h2-connect-write))
-                         (:h2-connect-read (do-h2-connect-read)))
-                     (ws-protocol:ws-error (e) (fail e))
-                     (http-error (e) (fail e))
-                     (error (e)
-                       (fail (make-condition 'ws-protocol:ws-connection-error
-                                             :message (princ-to-string e)))))))
+                   (failing-as (fail ws-protocol:ws-connection-error ws-protocol:ws-error http-error)
+                     (ecase phase
+                       (:connecting
+                        (when (tcp-connect-finish sock)
+                          (on-connected)))
+                       (:tls-hs (do-tls-hs))
+                       (:h2-settings (do-h2-settings))
+                       (:h2-connect-write (do-h2-connect-write))
+                       (:h2-connect-read (do-h2-connect-read))))))
               (with-event-backend (event-backend)
                 (with-event-loop-var (event-loop)
                   (setf timer
