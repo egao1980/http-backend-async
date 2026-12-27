@@ -50,7 +50,7 @@ answers T. → NIL when connected, else the condition."
                                do (sleep 0.002))
                    (error "connect still pending")))
                nil)
-          (ignore-errors (usocket:socket-close usock))))
+          (ignore-errors (http-backend-async::close-socket usock))))
     (error (e) e)))
 
 ;;; #198: F_SETFL's flags are a variadic argument; passed as a fixed one, Apple
@@ -59,8 +59,8 @@ answers T. → NIL when connected, else the condition."
 (deftest test-nonblocking-mode-reads-back
   (if (socket-fd-supported-p)
       (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :element-type '(unsigned-byte 8)))
-             (usock (usocket:socket-connect "127.0.0.1" (usocket:get-local-port listener)
-                                            :element-type '(unsigned-byte 8))))
+             (usock (http-backend-async::tcp-connect
+                     "127.0.0.1" (usocket:get-local-port listener))))
         (unwind-protect
              (flet ((flags ()
                       ;; 3: F_GETFL
@@ -72,8 +72,8 @@ answers T. → NIL when connected, else the condition."
                  (ok (= (logior before o-nonblock) (flags)) "on, the other flags kept")
                  (http-backend-async::set-socket-nonblocking usock nil)
                  (ok (= (logandc2 before o-nonblock) (flags)) "off again")))
-          (usocket:socket-close usock)
-          (usocket:socket-close listener)))
+          (http-backend-async::close-socket usock)
+          (http-backend-async::close-socket listener)))
       (skip "no socket descriptor in this Lisp")))
 
 (deftest test-nb-connect-under-gc-load

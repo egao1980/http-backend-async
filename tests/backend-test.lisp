@@ -488,7 +488,7 @@
   #+abcl
   (ok (not (socket-fd-supported-p)))
   (let ((http-backend-async::*socket-fd-readers* '(("NO-SUCH-PACKAGE-65" "SOCKET-FD")))
-        (http-backend-async::*socket-fd-holders* '()))
+        (http-backend-async::*socket-fd-detachers* '()))
     (ok (not (socket-fd-supported-p)))
     (ok (signals (make-async-backend) 'unsupported-implementation))
     (let ((c (handler-case (make-async-backend) (error (e) e))))
@@ -502,32 +502,32 @@
               (make-async-backend)))
         "USE-VALUE returns the caller's value")))
 
-;;; #166: a Lisp whose descriptor must be held (Miser) acquires it once per
-;;; socket in SOCKET-FD and releases it after CLOSE-SOCKET has closed.
+;;; #73: a Lisp whose descriptor is detached (Miser) detaches it once per
+;;; socket in SOCKET-FD and closes it from CLOSE-SOCKET.
 
 (defvar *held-fd-log* '())
 
-(defun %test-acquire-fd (impl)
+(defun %test-detach-fd (impl)
   (declare (ignore impl))
-  (push :acquire *held-fd-log*)
+  (push :detach *held-fd-log*)
   4242)
 
-(defun %test-release-fd (impl)
-  (declare (ignore impl))
-  (push :release *held-fd-log*)
+(defun %test-close-fd (fd)
+  (declare (ignore fd))
+  (push :close *held-fd-log*)
   nil)
 
-(deftest socket-fd-holds-the-descriptor-until-close
+(deftest socket-fd-detaches-the-descriptor-until-close
   (let ((http-backend-async::*socket-fd-readers* '())
-        (http-backend-async::*socket-fd-holders*
-          '(("HTTP-BACKEND-ASYNC/TESTS" "%TEST-ACQUIRE-FD" "%TEST-RELEASE-FD")))
+        (http-backend-async::*socket-fd-detachers*
+          '(("HTTP-BACKEND-ASYNC/TESTS" "%TEST-DETACH-FD" "%TEST-CLOSE-FD")))
         (*held-fd-log* '())
         (usock (usocket:socket-listen "127.0.0.1" 0 :reuse-address t)))
-    (ok (socket-fd-supported-p) "a holder makes the Lisp supported")
+    (ok (socket-fd-supported-p) "a detacher makes the Lisp supported")
     (ok (eql 4242 (http-backend-async::socket-fd usock)))
-    (ok (eql 4242 (http-backend-async::socket-fd usock)) "the held one again")
-    (ok (equal '(:acquire) *held-fd-log*) "acquired once")
+    (ok (eql 4242 (http-backend-async::socket-fd usock)) "the detached one again")
+    (ok (equal '(:detach) *held-fd-log*) "detached once")
     (http-backend-async::close-socket usock)
-    (ok (equal '(:release :acquire) *held-fd-log*) "released at close")
+    (ok (equal '(:close :detach) *held-fd-log*) "closed at close")
     (http-backend-async::close-socket usock)
-    (ok (equal '(:release :acquire) *held-fd-log*) "released only once")))
+    (ok (equal '(:close :detach) *held-fd-log*) "closed only once")))

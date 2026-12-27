@@ -137,7 +137,7 @@ its ON-IO then forwards here (no cancel + re-register of a live fd).")
 (defmethod connection-alive-p ((mux h2-mux))
   (and (h2-mux-usable-p mux)
        (async-h2-conn-socket mux)
-       (ignore-errors (usocket:socket (async-h2-conn-socket mux)))))
+       (ignore-errors (%impl-socket (async-h2-conn-socket mux)))))
 
 (defmethod pool-discard ((pool lru-connection-pool) (mux h2-mux))
   "Evicted or refused: stop taking streams; close once the open ones finish."
