@@ -1,5 +1,5 @@
 (defsystem "http-backend-async"
-  :version "0.9.1"
+  :version "0.9.2"
   :description "Async http-protocol backend on event-protocol (register-io)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -59,8 +59,14 @@
                (:file "h2-mux")
                (:file "tunnel")
                (:file "backend")
+               (:file "request")
+               (:file "request-response")
+               (:file "request-h2")
+               (:file "request-io")
+               (:file "send-async")
                (:file "io-group")
                (:file "websocket")
+               (:file "websocket-open")
                (:file "sync"))
   :in-order-to ((test-op (test-op "http-backend-async/tests"))))
 
