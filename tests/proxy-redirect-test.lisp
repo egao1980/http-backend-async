@@ -211,6 +211,9 @@
                             (await (get-async (first (first chain))
                                               :client client
                                               :auth +origin-credentials+
+                                              :headers '(("traceparent" . "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+                                              :trace-context t
+                                              :trace-baggage '(("tenant" "7"))
                                               :cookies (%origin-cookie-jar))
                                    :timeout 15)
                           (error (e) e))))))))))
@@ -267,6 +270,9 @@
           (if authorization-p
               "Authorization while the origin stays the same"
               "no Authorization once a hop went to another origin"))
+      (dolist (header '("traceparent: 00-4bf9" "baggage: tenant=7"))
+        (ok (eq authorization-p (and (search header head :test #'char-equal) t))
+            (format nil "~A only to the first origin (~A)" header authorization-p)))
       (ok (eq cookie-p (and (search "session=made-up" head) t))
           (if cookie-p
               "the jar's origin.test cookie"

@@ -105,6 +105,12 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Changes in 0.10.0
+
+- http-protocol's `:trace-context` works (needs 0.16.0). A redirect to another
+  origin drops `traceparent`, `tracestate` and `baggage` with `Authorization`
+  (#216).
+
 ## Fixes in 0.9.3
 
 - A streamed body (`:want-stream`) ends for its reader after the connection is

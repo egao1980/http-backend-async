@@ -28,6 +28,8 @@
   (declare (ignore backend))
   t)
 
+(defmethod backend-drops-trace-context-p ((backend async-backend)) t)
+
 (defmethod backend-http-versions ((backend async-backend))
   "RFC 9112 + RFC 9113: h2 by ALPN on https://, with prior knowledge (h2c, a
    forced :HTTP/2) on http://."
