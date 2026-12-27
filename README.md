@@ -105,6 +105,12 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.10.1
+
+- The default proxy configuration is loaded once, not again for every blocking
+  request (#219). On Windows, where it is read from the registry, a request on a
+  kept-alive connection took 33 ms longer than it had to.
+
 ## Changes in 0.10.0
 
 - http-protocol's `:trace-context` works (needs 0.16.0). A redirect to another
