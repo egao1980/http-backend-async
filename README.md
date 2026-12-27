@@ -105,6 +105,13 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.10.2
+
+- A host with several addresses: when the connect to one is refused, the next one
+  is tried, for requests and WebSockets, and for `:connect-to` with several
+  addresses on every Lisp (#223). On SBCL a refusal that did not come at once
+  ended the request.
+
 ## Fixes in 0.10.1
 
 - The default proxy configuration is loaded once, not again for every blocking

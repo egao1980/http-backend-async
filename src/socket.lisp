@@ -268,11 +268,13 @@ so ::1 came back with no address and the connect failed with EADDRNOTAVAIL
              :message (format nil "DNS failed for ~A: ~A" host (%condition-text e))))))
 
 #+sbcl
-(defun %parse-address (text)
-  "IPv4 or IPv6 address TEXT → the octet vector sb-bsd-sockets dials."
-  (or (%address-literal text)
-      (error 'http-connection-error
-             :message (format nil "not an IP address: ~A" text))))
+(defun %parse-address (address)
+  "IPv4 or IPv6 ADDRESS, text or octets → the octet vector sb-bsd-sockets dials."
+  (if (typep address '(and vector (not string)))
+      address
+      (or (%address-literal address)
+          (error 'http-connection-error
+                 :message (format nil "not an IP address: ~A" address)))))
 
 #+sbcl
 (defun %ensure-connected-stream (usock)
@@ -369,7 +371,7 @@ Returns (values usock :connected|:pending), or (values nil error) on immediate f
 (defun tcp-connect-nb (host port &key addresses timeout on-async)
   "Start TCP connect without blocking the event loop when possible.
 
-Returns (values usocket status) where STATUS is:
+Returns (values usocket status untried) where STATUS is:
   :connected — ready for I/O
   :pending   — arm register-io :write, then TCP-CONNECT-FINISH
   :async     — (USOCKET is NIL) the connect runs on a worker thread, which
@@ -377,9 +379,12 @@ Returns (values usocket status) where STATUS is:
 
 On SBCL, tries each DNS address until one connects or goes pending
 (immediate refusals/unreachable skip to the next; EINPROGRESS stops the walk).
+UNTRIED are the addresses left then: when the pending connect fails, call again
+with them as ADDRESSES (#223).
 Other Lisps have no nonblocking connect here: given ON-ASYNC, the blocking
 connect (bounded by TIMEOUT seconds) runs on its own thread, so the loop and
-its connect timeout keep running (#139); without it, it blocks the caller."
+its connect timeout keep running (#139); without it, it blocks the caller. They
+try each of ADDRESSES in turn."
   #+sbcl
   (declare (ignore timeout on-async))
   #+sbcl
@@ -388,22 +393,25 @@ its connect timeout keep running (#139); without it, it blocks the caller."
                      (mapcar #'%parse-address addresses)
                      (%resolve-inet-addresses host)))
           (last-err nil))
-      (dolist (addr addrs
-                    (error 'http-connection-error
+      (loop for (addr . untried) on addrs
+            do (multiple-value-bind (usock status-or-err)
+                   (%try-connect-addr addr port)
+                 (if usock
+                     (return (values usock status-or-err untried))
+                     (setf last-err status-or-err)))
+            finally (error 'http-connection-error
                            :message (format nil "connect ~A:~A failed: ~A"
                                             host port
-                                            (or last-err "no addresses"))))
-        (multiple-value-bind (usock status-or-err)
-            (%try-connect-addr addr port)
-          (if usock
-              (return (values usock status-or-err))
-              (setf last-err status-or-err))))))
+                                            (or last-err "no addresses"))))))
   #-sbcl
-  (flet ((connect ()
-           (let ((usock (tcp-connect (or (first addresses) host) port
-                                     :timeout timeout)))
-             (set-socket-nonblocking usock t)
-             usock)))
+  (labels ((dial (targets)
+             (handler-case (tcp-connect (first targets) port :timeout timeout)
+               (http-connection-error (e)
+                 (if (rest targets) (dial (rest targets)) (error e)))))
+           (connect ()
+             (let ((usock (dial (or addresses (list host)))))
+               (set-socket-nonblocking usock t)
+               usock)))
     (if on-async
         (progn
           (stack-concurrency:make-thread

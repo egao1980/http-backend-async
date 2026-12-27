@@ -25,6 +25,34 @@
           (format nil "connection error (got ~A: ~A)" (type-of outcome) outcome))
       (ok (< secs 5) (format nil "failed within 5 s (took ~,1F s)" secs)))))
 
+(defun %get-dialling (hb port addresses)
+  "GET http://many.test:PORT/ok, many.test being ADDRESSES → response or condition."
+  (let ((client (make-http-client hb :pool nil :retry nil
+                                     :defaults (list :connect-to
+                                                     (list (cons "many.test" addresses))))))
+    (handler-case
+        (await (get-async (format nil "http://many.test:~D/ok" port)
+                          :client client :timeout 10)
+               :timeout 15)
+      (error (e) e))))
+
+(deftest refused-address-is-followed-by-the-next
+  "#223: a host with several addresses, the first ones refusing: the request goes
+   on to the next one, as curl does. The refusal of a pending connect counts too."
+  (let ((*http-fixture-handler* nil)
+        (*http-fixture-keep-alive* nil))
+    (with-fixture (port http-fixture)
+      (with-async-test (eb el hb)
+        (dolist (addresses '(("::1" "127.0.0.1")
+                             ("::1" "::1" "127.0.0.1")))
+          (let ((res (%get-dialling hb port addresses)))
+            (ok (typep res 'http-response) (format nil "~A: ~A" addresses res))))))))
+
+(deftest every-address-refused-is-a-connection-error
+  (with-async-test (eb el hb)
+    (let ((res (%get-dialling hb (%refused-port) '("127.0.0.1" "127.0.0.1"))))
+      (ok (typep res 'http-connection-error) (format nil "~A: ~A" (type-of res) res)))))
+
 (deftest bound-event-backend-without-loop
   "#80: a bound *EVENT-BACKEND* and no *EVENT-LOOP* or maker: a blocking
    request makes its own loop of that backend."

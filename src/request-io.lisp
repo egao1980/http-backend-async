@@ -66,7 +66,9 @@
                         (%req-do-connect st))))))
       (setf h2-waited-p t))))
 
-(define-request-step %req-dial-origin ()
+(define-request-step %req-dial-origin (&optional addresses)
+  "Connect to the route's host, or to ADDRESSES of it: the ones a refused connect
+   left untried."
   (failing-as ((%req-fail st) http-connection-error http-error)
     (when (and (route-absolute-form-p route)
                (http2-prior-knowledge-p version-pref scheme))
@@ -74,14 +76,16 @@
              :requested :http/2
              :negotiated nil
              :message "no cleartext HTTP/2 through an HTTP proxy"))
-    (multiple-value-bind (usock status)
+    (multiple-value-bind (usock status untried)
         (tcp-connect-nb (route-host route) (route-port route)
-                        :addresses (and (eq (route-form route) :direct)
-                                        (client-connect-addresses client (route-host route)))
+                        :addresses (or addresses
+                                       (and (eq (route-form route) :direct)
+                                            (client-connect-addresses client (route-host route))))
                         :timeout connect-limit
                         :on-async (lambda (usock condition)
                                     (%req-on-async-connect st usock condition)))
-      (setf phase :connecting)
+      (setf phase :connecting
+            untried-addresses untried)
       (unless (eq status :async)
         (%req-adopt-dialed-socket st usock status)))))
 
@@ -114,6 +118,26 @@
   (ecase status
     (:connected (%req-on-connected st))
     (:pending (%req-arm-io st :write))))
+
+(define-request-step %req-connect-failed (condition)
+  "The pending connect ended with CONDITION: dial the host's next address, if one
+   is left (#223). The request timer keeps running."
+  (cond
+    ((null untried-addresses) (%req-fail st condition))
+    (t
+     (when-let ((io (async-request-io-handle handle)))
+       (ignore-errors (cancel event-backend io))
+       (setf (async-request-io-handle handle) nil))
+     (ignore-errors (close-socket sock))
+     (setf io-dir nil
+           io-cell nil
+           sock nil
+           (async-request-socket handle) nil
+           fd nil
+           phase :reconnect)
+     (%req-next-tick st (lambda ()
+                          (unless (async-request-canceled-p handle)
+                            (%req-dial-origin st untried-addresses)))))))
 
 (define-request-step %req-on-connected ()
   (set-socket-nonblocking sock t)
@@ -376,15 +400,21 @@
     (return-from %req-on-io
       (if (and (member phase '(:write :read)) (%req-stale-pooled-p st))
           (%req-retry-on-fresh-connection st)
-          (%req-fail st (make-condition
-                         (if (member phase '(:tls-hs :proxy-tls-hs))
-                             'http-tls-error
-                             'http-connection-error)
-                         :message (poll-error-message code))))))
+          (let ((condition (make-condition
+                            (if (member phase '(:tls-hs :proxy-tls-hs))
+                                'http-tls-error
+                                'http-connection-error)
+                            :message (poll-error-message code))))
+            (if (eq phase :connecting)
+                (%req-connect-failed st condition)
+                (%req-fail st condition))))))
   (handler-case
       (ecase phase
         (:connecting
-         (when (tcp-connect-finish sock)
+         (when (handler-case (tcp-connect-finish sock)
+                 (http-connection-error (e)
+                   (%req-connect-failed st e)
+                   nil))
            (%req-on-connected st)))
         (:handshake (%req-do-handshake st))
         ((:proxy-tls-hs :tls-hs) (%req-do-tls-hs st))

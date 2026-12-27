@@ -9,6 +9,7 @@
    session, phase and output are CONN's slots."
   conn client uri host port tls-context headers protocols
   on-open on-error
+  (untried-addresses '())
   (timer nil)
   (finished-p nil))
 
@@ -79,14 +80,18 @@
 ;;; ---------------------------------------------------------------------------
 ;;; TCP and TLS
 
-(define-ws-opening-step %wo-start ()
+(define-ws-opening-step %wo-start (&optional addresses)
+  "Connect to the host, or to ADDRESSES of it: the ones a refused connect left
+   untried."
   (failing-as ((%wo-fail wo) ws-protocol:ws-connection-error)
-    (multiple-value-bind (usock status)
+    (multiple-value-bind (usock status untried)
         (tcp-connect-nb (%wo-host wo) (%wo-port wo)
+                        :addresses addresses
                         :timeout 30.0
                         :on-async (lambda (usock condition)
                                     (%wo-on-async-connect wo usock condition)))
-      (setf phase :connecting)
+      (setf phase :connecting
+            (%wo-untried-addresses wo) untried)
       (unless (eq status :async)
         (%wo-adopt-socket wo usock status)))))
 
@@ -109,6 +114,20 @@
     (ecase status
       (:connected (%wo-on-connected wo))
       (:pending (%wo-arm-io wo :write)))))
+
+(define-ws-opening-step %wo-connect-failed (message)
+  "The pending connect failed: dial the host's next address, if one is left (#223)."
+  (let ((untried (%wo-untried-addresses wo)))
+    (cond
+      ((null untried)
+       (%wo-fail wo (make-condition 'ws-protocol:ws-connection-error :message message)))
+      (t
+       (%async-ws-stop-io conn)
+       (ignore-errors (close-socket sock))
+       (setf sock nil
+             fd nil
+             phase :reconnect)
+       (%wo-next-tick wo (lambda () (unless finished-p (%wo-start wo untried))))))))
 
 (define-ws-opening-step %wo-on-connected ()
   (set-socket-nonblocking sock t)
@@ -248,15 +267,20 @@
 
 (define-ws-opening-step %wo-on-io (status &optional code)
   "The IO callback of the handshake."
-  (when finished-p (return-from %wo-on-io nil))
+  (when (or finished-p (eq phase :reconnect)) (return-from %wo-on-io nil))
   (when (eq status :error)
     (return-from %wo-on-io
-      (%wo-fail wo (make-condition 'ws-protocol:ws-connection-error
-                                   :message (poll-error-message code)))))
+      (if (eq phase :connecting)
+          (%wo-connect-failed wo (poll-error-message code))
+          (%wo-fail wo (make-condition 'ws-protocol:ws-connection-error
+                                       :message (poll-error-message code))))))
   (failing-as ((%wo-fail wo) ws-protocol:ws-connection-error ws-protocol:ws-error http-error)
     (ecase phase
       (:connecting
-       (when (tcp-connect-finish sock)
+       (when (handler-case (tcp-connect-finish sock)
+               (http-connection-error (e)
+                 (%wo-connect-failed wo (princ-to-string e))
+                 nil))
          (%wo-on-connected wo)))
       (:tls-hs (%wo-do-tls-hs wo))
       (:h2-settings (%wo-do-h2-settings wo))
