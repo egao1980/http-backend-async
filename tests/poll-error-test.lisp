@@ -76,22 +76,29 @@
 
 (defun %set-linger-zero (usock)
   "Make closing USOCK send RST instead of FIN."
-  (let ((fd (http-backend-async::socket-fd usock)))
-    (multiple-value-bind (level optname)
-        #+linux (values 1 13)
-        #-linux (values #xffff #x0080)
-      #+(or windows win32)
-      (cffi:with-foreign-object (l :unsigned-short 2)
-        (setf (cffi:mem-aref l :unsigned-short 0) 1
-              (cffi:mem-aref l :unsigned-short 1) 0)
-        (cffi:foreign-funcall "setsockopt" :uintptr fd :int level :int optname
-                              :pointer l :int 4 :int))
-      #-(or windows win32)
-      (cffi:with-foreign-object (l :int 2)
-        (setf (cffi:mem-aref l :int 0) 1
-              (cffi:mem-aref l :int 1) 0)
-        (cffi:foreign-funcall "setsockopt" :int fd :int level :int optname
-                              :pointer l :int 8 :int)))))
+  (flet ((set-linger (fd)
+           (multiple-value-bind (level optname)
+               #+linux (values 1 13)
+             #-linux (values #xffff #x0080)
+             (zerop
+              #+(or windows win32)
+              (cffi:with-foreign-object (l :unsigned-short 2)
+                (setf (cffi:mem-aref l :unsigned-short 0) 1
+                      (cffi:mem-aref l :unsigned-short 1) 0)
+                (cffi:foreign-funcall "setsockopt" :uintptr fd :int level :int optname
+                                                   :pointer l :int 4 :int))
+              #-(or windows win32)
+              (cffi:with-foreign-object (l :int 2)
+                (setf (cffi:mem-aref l :int 0) 1
+                      (cffi:mem-aref l :int 1) 0)
+                (cffi:foreign-funcall "setsockopt" :int fd :int level :int optname
+                                                   :pointer l :int 8 :int))))))
+    (unless ;; SOCKET-FD takes the descriptor away from the socket on Miser, which
+        ;; refuses that once the socket has a stream.
+        #+miser (miser-socket:with-socket-descriptor (fd (usocket:socket usock))
+                  (set-linger fd))
+      #-miser (set-linger (http-backend-async::socket-fd usock))
+      (error "setsockopt SO_LINGER failed."))))
 
 (defun %start-reset-server ()
   "Origin that answers with half a response, then resets the connection.
