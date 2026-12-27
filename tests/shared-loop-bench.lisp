@@ -228,3 +228,25 @@
     (with-fixture (origin mt-origin)
       (ok (= 900 (%bench-best hb origin 1 300)))
       (ok (= 2400 (%bench-best hb origin 8 100))))))
+
+;;; #204: on CCL a collection while a request's closures were made corrupted
+;;; them; two allocating threads beside the requests killed the image at once.
+(deftest requests-beside-allocating-threads
+  (with-no-bound-loop (hb)
+    (with-fixture (origin mt-origin)
+      (let* ((stop nil)
+             (keep (make-array 2 :initial-element nil))
+             (allocators
+               (loop for i below 2
+                     collect (let ((i i))
+                               (stack-concurrency:make-thread
+                                (lambda ()
+                                  (loop until stop
+                                        do (loop repeat 20
+                                                 do (setf (svref keep i) (make-array 20000)))
+                                           (sleep 0.001)))
+                                :name "allocator")))))
+        (unwind-protect (ok (= 1600 (%bench hb origin 8 200)))
+          (setf stop t)
+          (dolist (thread allocators)
+            (ok (nth-value 1 (%join thread 10)) "an allocating thread ended")))))))

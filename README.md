@@ -105,6 +105,15 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Changes in 0.9.2
+
+- CCL: requests no longer corrupt memory when another thread allocates (#204:
+  `BOGUS object`, memory faults, a dead process). CCL 1.14 and older links the
+  closures of a `LABELS` without its ephemeral GC's write barrier; `send-async`
+  and `connect-async` made such closures for each request. Both are top-level
+  functions of an explicit state now (#181). CCL fixed it after 1.14
+  (Clozure/ccl#727).
+
 ## Changes in 0.8.1
 
 - WebSocket `connect-async` compiles on CCL 1.14 arm64 again: the handshake
