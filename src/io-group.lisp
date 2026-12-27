@@ -73,7 +73,10 @@
 
 (defun %capture-specials ()
   "+IO-CAPTURED-SPECIALS+ and the caller's cl+ssl global context (as
-   *CARRIED-TLS-CONTEXT*, #123) → (values symbols values) for PROGV."
+   *CARRIED-TLS-CONTEXT*, #123) → (values symbols values) for PROGV.
+   The default proxy configuration is loaded here: loaded on the I/O thread it
+   would be lost with that thread's binding, and loaded again by every request (#219)."
+  (ensure-default-proxy-config)
   (loop for s in +io-captured-specials+
         when (boundp s) collect s into syms and collect (symbol-value s) into vals
         finally (return (values (cons '*carried-tls-context* syms)

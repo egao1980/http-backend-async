@@ -81,6 +81,19 @@
       (ok (< (%median timed) 10) report)
       (ok (< (%median async) 10) report))))
 
+;;; #219: the I/O thread's binding of the configuration took the loaded one with
+;;; it, so every blocking request loaded the system's again (33 ms on Windows).
+(deftest the-default-proxy-configuration-is-loaded-once
+  (let ((http-protocol:*default-proxy-config* nil))
+    (%with-keep-alive-origin ()
+      (with-no-bound-loop (hb)
+        (let ((client (make-http-client hb :pool (make-lru-connection-pool :max-size 4))))
+          (http:get (fixture-url "/x") :client client)
+          (let ((loaded http-protocol:*default-proxy-config*))
+            (ok loaded "the first request leaves it to its caller")
+            (http:get (fixture-url "/x") :client client)
+            (ok (eq http-protocol:*default-proxy-config* loaded))))))))
+
 (defclass %slow-pool (lru-connection-pool) ()
   (:documentation "An LRU pool that takes its time to take a connection back."))
 
