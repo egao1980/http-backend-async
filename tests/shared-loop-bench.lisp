@@ -74,6 +74,18 @@
                 t)))
         (%mt-count origin :active -1)))))
 
+(defun %mt-serve-connection (origin client)
+  "Serve CLIENT until its peer hangs up, then close it. This thread alone closes
+   it (#210): two threads that close one SBCL stream at once can each put its
+   buffer back for reuse, and two later connections then share that buffer."
+  (unwind-protect
+       (handler-case
+           (loop while (%mt-serve-request origin (usocket:socket-stream client)))
+         (error () nil))
+    (stack-concurrency:with-lock ((mt-lock origin))
+      (setf (mt-conns origin) (remove client (mt-conns origin)))
+      (ignore-errors (usocket:socket-close client)))))
+
 (defun %mt-start ()
   (let* ((server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t :backlog 128
                                                       :element-type '(unsigned-byte 8)))
@@ -95,13 +107,7 @@
                  (stack-concurrency:with-lock ((mt-lock origin))
                    (push client (mt-conns origin)))
                  (stack-concurrency:make-thread
-                  (lambda ()
-                    (unwind-protect
-                         (handler-case
-                             (loop while (%mt-serve-request
-                                          origin (usocket:socket-stream client)))
-                           (error () nil))
-                      (ignore-errors (usocket:socket-close client))))
+                  (lambda () (%mt-serve-connection origin client))
                   :name "mt-origin conn"))))
            :name "mt-origin accept"))
     origin))
@@ -126,8 +132,16 @@
                              :element-type '(unsigned-byte 8) :timeout 2)))
   (%join (mt-thread origin) 5)
   (ignore-errors (usocket:socket-close (mt-socket origin)))
-  (dolist (c (stack-concurrency:with-lock ((mt-lock origin)) (mt-conns origin)))
-    (ignore-errors (usocket:socket-close c))))
+  ;; Shut down only: each connection's own thread then reads the end and
+  ;; closes it. Under the lock, so none is closed meanwhile.
+  (flet ((conns-left ()
+           (stack-concurrency:with-lock ((mt-lock origin)) (length (mt-conns origin)))))
+    (stack-concurrency:with-lock ((mt-lock origin))
+      (dolist (c (mt-conns origin))
+        (ignore-errors (usocket:socket-shutdown c :io))))
+    (loop repeat 250 while (plusp (conns-left)) do (sleep 0.02))
+    (when (plusp (conns-left))
+      (warn "mt-origin: ~D connection~:P still open after 5 s" (conns-left)))))
 
 (deffixture mt-origin ()
   "A thread-per-connection keep-alive origin for the blocking-request tests."
