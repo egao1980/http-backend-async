@@ -78,6 +78,7 @@
       ;; fresh socket when a pooled one reads EOF before any response octet.
       (replay-octets nil)
       (response-octets-seen 0)
+      (untried-addresses '())  ; the host's addresses a pending connect left (#223)
       (stale-retried-p nil)
       (retry-any-method-p nil)  ; opt-in replay of any method (#77)
       (version-pref nil)
