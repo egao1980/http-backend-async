@@ -86,6 +86,8 @@ answers T. → NIL when connected, else the condition."
          (stop nil)
          (lock (stack-concurrency:make-lock))
          (failures '())
+         (connected 0)
+         (accepted 0)
          (acceptor (stack-concurrency:make-thread
                     (lambda ()
                       (loop until stop
@@ -93,7 +95,9 @@ answers T. → NIL when connected, else the condition."
                                                                     :ready-only t)
                                  (let ((s (ignore-errors (usocket:socket-accept server))))
                                    ;; closed at once: no unread data, so the client sees a FIN, not a reset
-                                   (when s (usocket:socket-close s))))))
+                                   (when s (usocket:socket-close s))
+                                   (stack-concurrency:with-lock (lock)
+                                     (incf accepted))))))
                     :name "141 acceptor"))
          (garbage (stack-concurrency:make-thread
                    (lambda ()
@@ -109,9 +113,16 @@ answers T. → NIL when connected, else the condition."
                               (lambda ()
                                 (dotimes (i 200)
                                   (let ((e (%connect-and-finish port)))
-                                    (when e
-                                      (stack-concurrency:with-lock (lock)
-                                        (push (princ-to-string e) failures)))))))))
+                                    (stack-concurrency:with-lock (lock)
+                                      (if e
+                                          (push (princ-to-string e) failures)
+                                          (incf connected))))
+                                  ;; macOS queues 128 connections whatever the backlog says
+                                  ;; and resets the next: let the acceptor catch up (5 s at most)
+                                  (loop repeat 2500
+                                        while (stack-concurrency:with-lock (lock)
+                                                (> (- connected accepted) 64))
+                                        do (sleep 0.002)))))))
       (setf stop t)
       (stack-concurrency:join-thread acceptor)
       (stack-concurrency:join-thread garbage)
