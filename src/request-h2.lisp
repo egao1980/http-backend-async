@@ -202,9 +202,7 @@
       (streaming-final-p
        (when streamed-response
          (setf (response-trailers streamed-response) trailers))
-       (when body-feed
-         (async-body-eof body-feed))
-       (%req-complete st))
+       (%req-end-stream-body st))
       ((not (async-request-canceled-p handle))
        (handler-case
            (multiple-value-bind (status headers*) (h2-streaming-status-headers h2-stream)
