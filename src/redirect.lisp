@@ -72,9 +72,9 @@
          (new-body (if (redirect-keeps-body-p status method)
                        body-octets
                        (make-array 0 :element-type '(unsigned-byte 8))))
-         (drop (if (redirect-same-origin-p from uri)
-                   '("host" "cookie" "proxy-authorization")
-                   '("host" "cookie" "proxy-authorization" "authorization")))
+         (drop (append '("host" "cookie" "proxy-authorization")
+                       (unless (redirect-same-origin-p from uri)
+                         (cons "authorization" +trace-header-names+))))
          (headers (remove-if (lambda (pair) (member (car pair) drop :test #'string-equal))
                              headers)))
     (multiple-value-bind (host port scheme) (%uri-host-port uri)
