@@ -45,6 +45,7 @@ jobs:
             event_backend: libuv
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.os] || matrix.os }}
+    timeout-minutes: 30
     container: ${{ startsWith(matrix.os, 'ubuntu') && 'ghcr.io/egao1980/cl-repository/ci-base:latest' || fromJSON('null') }}
     defaults:
       run:

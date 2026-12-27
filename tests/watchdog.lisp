@@ -9,6 +9,7 @@
 ;;; HTTP_ASYNC_TEST_DEADLINE_EXIT=1) it then exits the process with status 3,
 ;;; so a hang ends the job in a minute with a report. It never unwinds a test
 ;;; thread: exit is an abort that runs no other thread's code (cl-stack#464).
+;;; When the report hangs too, a child kills the process 30 s later (#218).
 
 (defun %env-seconds (name default)
   (let ((v (process-protocol:environment-variable name)))
@@ -41,10 +42,21 @@
            (ignore-errors (rove/core/stats:stats-context-labels *watchdog-stats*)))
       "(unknown test)"))
 
+(defun %kill-if-hung (seconds)
+  "Start a child that kills this process unless it ended within SECONDS: the
+report can hang with the rest of the image (#218). POSIX only."
+  (when (uiop:os-unix-p)
+    (ignore-errors
+      (uiop:launch-program
+       (list "/bin/sh" "-c"
+             (format nil "i=0; while [ $i -lt ~D ]; do sleep 1; kill -0 $PPID 2>/dev/null || exit 0; i=$((i+1)); done; kill -9 $PPID"
+                     seconds))))))
+
 (defun %watchdog-report (seconds)
   (let ((out *watchdog-output*))
     (format out "~&;; WATCHDOG: test ~S still running after ~D s~%"
             (%watchdog-test-name) seconds)
+    (finish-output out)
     (dolist (th (stack-concurrency:all-threads))
       (format out "~&;; thread ~S~%" (stack-concurrency:thread-name th))
       #+sbcl
@@ -67,6 +79,8 @@
                                   internal-time-units-per-second)))
                  (when (> secs limit)
                    (setf *watchdog-reported* start)
+                   (when *watchdog-exit*
+                     (%kill-if-hung 30))
                    (ignore-errors (%watchdog-report secs))
                    (when *watchdog-exit*
                      (format *watchdog-output*
