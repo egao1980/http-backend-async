@@ -132,7 +132,7 @@ answers T. → NIL when connected, else the condition."
                 (length failures) (first failures)))))
 
 (deftest close-socket-ends-a-pending-connect
-  "A connect given up while it is pending (timeout, cancel) closes its
+  "#212: a connect given up while it is pending (timeout, cancel) closes its
    descriptor at once: the peer that accepted it reads the end."
   (let ((server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t
                                                      :element-type '(unsigned-byte 8)))
@@ -143,6 +143,13 @@ answers T. → NIL when connected, else the condition."
                         "127.0.0.1" (usocket:get-local-port server))))
            (setf peer (usocket:socket-accept server :element-type '(unsigned-byte 8)))
            (http-backend-async::close-socket client)
-           (ok (usocket:wait-for-input peer :timeout 3 :ready-only t) "the peer sees the close"))
+           ;; a blocking read on its own thread: WAIT-FOR-INPUT does not
+           ;; report the end of a connection on Windows
+           (let ((reader (stack-concurrency:make-thread
+                          (lambda ()
+                            (handler-case (read-byte (usocket:socket-stream peer) nil :end)
+                              (error () :end)))
+                          :name "pending-connect peer")))
+             (ok (eq :end (%join reader 3)) "the peer sees the close")))
       (when peer (usocket:socket-close peer))
       (usocket:socket-close server))))
