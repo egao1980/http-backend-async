@@ -725,7 +725,13 @@ Winsock error → HTTP-CONNECTION-ERROR."
   (if (miser-socket:tcp-socket-p usock)
       (ignore-errors (miser-socket:socket-close usock))
       (ignore-errors (usocket:socket-close usock)))
-  #-miser
+  ;; Not USOCKET:SOCKET-CLOSE, which closes the stream only: a pending
+  ;; connect has none yet, so its descriptor stayed open until a GC. This
+  ;; also makes the socket forget its descriptor, whose number the next
+  ;; connection gets.
+  #+sbcl
+  (ignore-errors (sb-bsd-sockets:socket-close (%impl-socket usock) :abort t))
+  #-(or miser sbcl)
   (ignore-errors (usocket:socket-close usock)))
 
 (defun close-socket (usock)
