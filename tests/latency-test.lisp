@@ -80,3 +80,25 @@
       (ok (< (%median post) 10) report)
       (ok (< (%median timed) 10) report)
       (ok (< (%median async) 10) report))))
+
+(defclass %slow-pool (lru-connection-pool) ()
+  (:documentation "An LRU pool that takes its time to take a connection back."))
+
+(defmethod http-protocol:pool-release :before ((pool %slow-pool) key connection
+                                               &key on-evict)
+  (declare (ignore key connection on-evict))
+  (sleep 0.2))
+
+(deftest a-streamed-body-ends-after-its-connection-is-pooled
+  "#211: who read a streamed body to its end finds the connection in the pool.
+   The fixture serves one connection at a time: a second request on a new
+   connection would wait for the first one's for ever."
+  (%with-keep-alive-origin ()
+    (with-no-bound-loop (hb)
+      (let* ((pool (make-instance '%slow-pool :max-size 4))
+             (client (make-http-client hb :pool pool :timeout 3)))
+        (dotimes (i 2)
+          (%drain-streamed-get (fixture-url "/x") client))
+        (ok (= 200 (response-status (http:get (fixture-url "/x") :client client))))
+        (ok (= 1 *fixture-accept-count*))
+        (http-protocol:pool-clear pool)))))

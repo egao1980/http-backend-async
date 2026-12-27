@@ -130,3 +130,26 @@ answers T. → NIL when connected, else the condition."
     (ok (null failures)
         (format nil "~D of 1600 connects failed~@[, first: ~A~]"
                 (length failures) (first failures)))))
+
+(deftest close-socket-ends-a-pending-connect
+  "#212: a connect given up while it is pending (timeout, cancel) closes its
+   descriptor at once: the peer that accepted it reads the end."
+  (let ((server (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t
+                                                     :element-type '(unsigned-byte 8)))
+        (peer nil))
+    (unwind-protect
+         ;; accepted first: a listener may never see a connection closed at once
+         (let ((client (http-backend-async::tcp-connect-nb
+                        "127.0.0.1" (usocket:get-local-port server))))
+           (setf peer (usocket:socket-accept server :element-type '(unsigned-byte 8)))
+           (http-backend-async::close-socket client)
+           ;; a blocking read on its own thread: WAIT-FOR-INPUT does not
+           ;; report the end of a connection on Windows
+           (let ((reader (stack-concurrency:make-thread
+                          (lambda ()
+                            (handler-case (read-byte (usocket:socket-stream peer) nil :end)
+                              (error () :end)))
+                          :name "pending-connect peer")))
+             (ok (eq :end (%join reader 3)) "the peer sees the close")))
+      (when peer (usocket:socket-close peer))
+      (usocket:socket-close server))))

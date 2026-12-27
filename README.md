@@ -105,6 +105,14 @@ One HTTP backend × N event loops (`event-backend-libuv`, `event-backend-libev`)
     (http:get url :client (http:make-http-client hb :strict-tls-eof t)))
   ```
 
+## Fixes in 0.9.3
+
+- A streamed body (`:want-stream`) ends for its reader after the connection is
+  back in the pool. The next request of the same client finds it there; before,
+  it could dial a second connection (#211).
+- SBCL: a connect given up while still pending (timeout, cancel) closes its
+  descriptor at once. Before, it stayed open until a garbage collection (#212).
+
 ## Changes in 0.9.2
 
 - CCL: requests no longer corrupt memory when another thread allocates (#204:

@@ -13,7 +13,7 @@
 
 (defun %hammer (hb client origin threads per-thread &optional (path "/ok"))
   "THREADS x PER-THREAD blocking GETs through CLIENT. → the number answered
-   ok, seconds taken."
+   ok, seconds taken, and the first condition that ended a thread, or NIL."
   (let* ((start (get-internal-real-time))
          (results (%run-threads
                    threads (lambda (i)
@@ -25,7 +25,8 @@
                                                  :method :get
                                                  :url (%mt-url origin path)))))))))
     (values (reduce #'+ (remove-if-not #'integerp results))
-            (max 1d-6 (%elapsed-since start)))))
+            (max 1d-6 (%elapsed-since start))
+            (find-if (lambda (r) (typep r 'condition)) results))))
 
 (deftest io-threads-option
   (with-no-bound-loop (hb)
@@ -88,8 +89,8 @@
               (c4 (make-http-client hb :io-threads 4 :timeout 10))
               (one 0) (four 0) (ratios '()))
           (flet ((rate (client)
-                   (multiple-value-bind (ok secs) (%hammer hb client origin 8 250)
-                     (ok (= 2000 ok) (format nil "~D of 2000 answered" ok))
+                   (multiple-value-bind (ok secs err) (%hammer hb client origin 8 250)
+                     (ok (= 2000 ok) (format nil "~D of 2000 answered~@[; a thread ended: ~A~]" ok err))
                      (/ ok secs))))
             (unwind-protect
                  (progn

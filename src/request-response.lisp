@@ -108,12 +108,16 @@
 ;;; ---------------------------------------------------------------------------
 ;;; A response read whole: redirect or deliver
 
+(define-request-step %req-end-stream-body ()
+  "The streamed body is in whole. The connection goes back to the pool before
+   the reader sees the end: its next request finds it there (#211)."
+  (unwind-protect (%req-complete st)
+    (when body-feed
+      (async-body-eof body-feed))))
+
 (define-request-step %req-finish-response ()
   (cond
-    (streaming-final-p
-     (when body-feed
-       (async-body-eof body-feed))
-     (%req-complete st))
+    (streaming-final-p (%req-end-stream-body st))
     (t
      (let ((set-cookies (%req-merge-cookies st hdrs)))
        (multiple-value-bind (body* headers*)
